@@ -848,8 +848,9 @@ export function archiveExpiredEpisodes(db, identity, policy, input, options = {}
     valid(typeof dryRun === "boolean");
     const batchSize = integer(input.batchSize ?? 50, 1, 100);
     const cursor = integer(input.cursor ?? 0, 0);
-    const nowMs = integer(input.now ?? (options.now ?? Date.now)(), 0);
+    const explicitNow = input.now === undefined ? null : integer(input.now, 0);
     if (dryRun) {
+        const nowMs = explicitNow ?? integer((options.now ?? Date.now)(), 0);
         return atomic(db, false, () => {
             const eligible = rows(db, `SELECT seq, id FROM team_topics
         WHERE scope=? AND kind='episode' AND status='current' AND availability='active'
@@ -878,42 +879,49 @@ export function archiveExpiredEpisodes(db, identity, policy, input, options = {}
             };
         });
     }
-    const payloadHash = sha256Hex(JSON.stringify(["memlet-episode-expiry-v1", scope, batchSize, cursor, nowMs]));
+    // Hash explicitNow (null when omitted) so retries with a ticking clock still match and replay the frozen cutoff.
+    const payloadHash = sha256Hex(JSON.stringify(["memlet-episode-expiry-v1", scope, batchSize, cursor, explicitNow]));
     const result = atomic(db, true, () => {
         const existing = rows(db, "SELECT payload_hash, applied_at FROM team_lifecycle_events WHERE workspace=? AND scope=? AND event_id=?", workspace, scope, batchId)[0];
         if (existing) {
             if (existing.payload_hash !== payloadHash) {
                 throw new TeamError("conflict");
             }
+            const meta = rows(db, `SELECT cutoff_now, retained_count, has_more, next_cursor
+        FROM team_expiry_batches
+        WHERE workspace=? AND scope=? AND batch_id=?`, workspace, scope, batchId)[0];
+            if (!meta) {
+                throw new TeamError("conflict");
+            }
             const priorIds = rows(db, `SELECT t.id FROM team_lifecycle_outcomes o
         JOIN team_topics t ON t.generation_id = o.generation_id AND t.revision = o.revision AND t.scope = o.scope
         WHERE o.workspace=? AND o.scope=? AND o.event_id=?
         ORDER BY t.seq ASC`, workspace, scope, batchId).map((r) => r.id);
-            const [retained] = rows(db, `SELECT count(*) AS n FROM team_topics
-        WHERE scope=? AND kind='episode' AND status='current' AND availability='active'`, scope);
             return {
                 dryRun: false,
                 workspace,
                 scope,
                 batchId,
                 status: "duplicate",
-                now: nowMs,
+                now: meta.cutoff_now,
                 eligibleIds: priorIds,
                 eligibleCount: priorIds.length,
                 archivedIds: priorIds,
                 archivedCount: priorIds.length,
-                retainedCount: retained.n,
-                hasMore: false,
-                nextCursor: null,
+                retainedCount: meta.retained_count,
+                hasMore: meta.has_more === 1,
+                nextCursor: meta.next_cursor,
             };
         }
+        const cutoffNow = explicitNow ?? integer((options.now ?? Date.now)(), 0);
         const candidates = rows(db, `SELECT seq, id, generation_id, revision FROM team_topics
       WHERE scope=? AND kind='episode' AND status='current' AND availability='active'
         AND expires_at IS NOT NULL AND expires_at <= ? AND seq > ?
       ORDER BY seq ASC
-      LIMIT ?`, scope, nowMs, cursor, batchSize + 1);
+      LIMIT ?`, scope, cutoffNow, cursor, batchSize + 1);
         const hasMore = candidates.length > batchSize;
         const batch = candidates.slice(0, batchSize);
+        const nextCursor = hasMore ? batch[batch.length - 1].seq : null;
         const appliedAt = (options.now ?? Date.now)();
         const archiveStmt = db.prepare("UPDATE team_topics SET availability='archived' WHERE seq=?");
         for (const row of batch) {
@@ -921,7 +929,7 @@ export function archiveExpiredEpisodes(db, identity, policy, input, options = {}
         }
         db.prepare(`INSERT INTO team_lifecycle_events
       (workspace, scope, event_id, payload_hash, event_type, actor, observed_at, applied_at)
-      VALUES (?, ?, ?, ?, 'episode_expired', ?, ?, ?)`).run(workspace, scope, batchId, payloadHash, principal.actor, nowMs, appliedAt);
+      VALUES (?, ?, ?, ?, 'episode_expired', ?, ?, ?)`).run(workspace, scope, batchId, payloadHash, principal.actor, cutoffNow, appliedAt);
         const insertOutcome = db.prepare(`INSERT INTO team_lifecycle_outcomes
       (workspace, scope, event_id, generation_id, revision, outcome, new_availability, fresh_evidence_alias)
       VALUES (?, ?, ?, ?, ?, 'applied', 'archived', NULL)`);
@@ -930,6 +938,9 @@ export function archiveExpiredEpisodes(db, identity, policy, input, options = {}
         }
         const [retained] = rows(db, `SELECT count(*) AS n FROM team_topics
       WHERE scope=? AND kind='episode' AND status='current' AND availability='active'`, scope);
+        db.prepare(`INSERT INTO team_expiry_batches
+      (workspace, scope, batch_id, cutoff_now, retained_count, has_more, next_cursor)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`).run(workspace, scope, batchId, cutoffNow, retained.n, hasMore ? 1 : 0, nextCursor);
         const ids = batch.map((r) => r.id);
         return {
             dryRun: false,
@@ -937,14 +948,14 @@ export function archiveExpiredEpisodes(db, identity, policy, input, options = {}
             scope,
             batchId,
             status: "processed",
-            now: nowMs,
+            now: cutoffNow,
             eligibleIds: ids,
             eligibleCount: ids.length,
             archivedIds: ids,
             archivedCount: ids.length,
             retainedCount: retained.n,
             hasMore,
-            nextCursor: hasMore ? batch[batch.length - 1].seq : null,
+            nextCursor,
         };
     });
     if (result.status !== "preview") {

@@ -91,6 +91,18 @@ CREATE TABLE IF NOT EXISTS team_lifecycle_events (
   PRIMARY KEY (workspace, scope, event_id)
 );
 
+CREATE TABLE IF NOT EXISTS team_expiry_batches (
+  workspace TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  batch_id TEXT NOT NULL,
+  cutoff_now INTEGER NOT NULL,
+  retained_count INTEGER NOT NULL,
+  has_more INTEGER NOT NULL CHECK(has_more IN (0, 1)),
+  next_cursor INTEGER,
+  PRIMARY KEY (workspace, scope, batch_id),
+  FOREIGN KEY (workspace, scope, batch_id) REFERENCES team_lifecycle_events(workspace, scope, event_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS team_lifecycle_outcomes (
   workspace TEXT NOT NULL,
   scope TEXT NOT NULL,

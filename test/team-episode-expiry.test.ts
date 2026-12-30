@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import {
@@ -231,4 +234,140 @@ test("archiveExpiredEpisodes processes bounded resumable batches and skips concu
   assert.equal(reader.history({ scope: FERN, topic: "ep/batch-4" })[0]!.availability, "archived");
   assert.ok(created.length === 5);
   db.close();
+});
+
+test("archiveExpiredEpisodes replays persisted continuation and frozen counts on duplicate retry (finding 1)", () => {
+  const db = setupDb();
+  const e1 = addRecord(db, { topic: "ep/r-1", kind: "episode", summary: "First expired episode.", request: "r1", expiresAt: NOW });
+  const e2 = addRecord(db, { topic: "ep/r-2", kind: "episode", summary: "Second expired episode.", request: "r2", expiresAt: NOW });
+
+  const first = archiveExpiredEpisodes(db, bot, autoOnly, {
+    workspace: WS,
+    scope: FERN,
+    batchId: "batch-dup-1",
+    batchSize: 1,
+    now: NOW,
+  });
+  assert.equal(first.status, "processed");
+  assert.equal(first.hasMore, true);
+  assert.ok(first.nextCursor !== null);
+  assert.equal(first.retainedCount, 1);
+  assert.deepEqual(first.archivedIds, [e1.id]);
+
+  // Retry identical request after simulated lost response — must replay continuation and counts.
+  const retry = archiveExpiredEpisodes(db, bot, autoOnly, {
+    workspace: WS,
+    scope: FERN,
+    batchId: "batch-dup-1",
+    batchSize: 1,
+    now: NOW,
+  });
+  assert.equal(retry.status, "duplicate");
+  assert.equal(retry.hasMore, true);
+  assert.equal(retry.nextCursor, first.nextCursor);
+  assert.equal(retry.retainedCount, 1);
+  assert.deepEqual(retry.archivedIds, [e1.id]);
+
+  // Finish sweep using retry's cursor.
+  const second = archiveExpiredEpisodes(db, bot, autoOnly, {
+    workspace: WS,
+    scope: FERN,
+    batchId: "batch-dup-2",
+    batchSize: 1,
+    cursor: retry.nextCursor!,
+    now: retry.now,
+  });
+  assert.deepEqual(second.archivedIds, [e2.id]);
+  assert.equal(second.hasMore, false);
+  assert.equal(second.nextCursor, null);
+  assert.equal(second.retainedCount, 0);
+  db.close();
+});
+
+test("archiveExpiredEpisodes freezes omitted clock cutoff across restart and distinguishes explicit now (finding 2)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "memlet-expiry-"));
+  const file = join(dir, "team.sqlite");
+  try {
+    let db = new DatabaseSync(file);
+    db.exec("PRAGMA foreign_keys = ON;");
+    migrateTeam(db);
+    const e1 = addRecord(db, { topic: "ep/clk-1", kind: "episode", summary: "Expires at 100.", request: "c1", expiresAt: 100 });
+    const e2 = addRecord(db, { topic: "ep/clk-2", kind: "episode", summary: "Expires at 150.", request: "c2", expiresAt: 150 });
+    const e3 = addRecord(db, { topic: "ep/clk-3", kind: "episode", summary: "Expires at 152.", request: "c3", expiresAt: 152 });
+
+    // First call omits input.now; injected clock returns 151 (lose this response).
+    archiveExpiredEpisodes(
+      db,
+      bot,
+      autoOnly,
+      { workspace: WS, scope: FERN, batchId: "b-lost", batchSize: 1 },
+      { now: () => 151 },
+    );
+    db.close();
+
+    // Restart and retry omitting input.now with clock advanced to 152.
+    db = new DatabaseSync(file);
+    db.exec("PRAGMA foreign_keys = ON;");
+    const retry = archiveExpiredEpisodes(
+      db,
+      bot,
+      autoOnly,
+      { workspace: WS, scope: FERN, batchId: "b-lost", batchSize: 1 },
+      { now: () => 152 },
+    );
+    assert.equal(retry.status, "duplicate");
+    assert.equal(retry.now, 151);
+    assert.equal(retry.hasMore, true);
+    assert.ok(retry.nextCursor !== null);
+    assert.equal(retry.retainedCount, 2);
+    assert.deepEqual(retry.archivedIds, [e1.id]);
+
+    // Switching from omitted now to explicit now conflicts.
+    assert.throws(
+      () =>
+        archiveExpiredEpisodes(db, bot, autoOnly, {
+          workspace: WS,
+          scope: FERN,
+          batchId: "b-lost",
+          batchSize: 1,
+          now: 151,
+        }),
+      isErr("conflict"),
+    );
+
+    // Resume using only the retry response (cursor + frozen cutoff 151) -> archives e2 (150), preserves e3 (152).
+    const next = archiveExpiredEpisodes(db, bot, autoOnly, {
+      workspace: WS,
+      scope: FERN,
+      batchId: "b-next",
+      batchSize: 1,
+      cursor: retry.nextCursor!,
+      now: retry.now,
+    });
+    assert.deepEqual(next.archivedIds, [e2.id]);
+    assert.equal(next.hasMore, false);
+    assert.equal(next.nextCursor, null);
+    assert.equal(next.retainedCount, 1);
+
+    // Explicit now mismatch on a new batch conflicts.
+    assert.throws(
+      () =>
+        archiveExpiredEpisodes(db, bot, autoOnly, {
+          workspace: WS,
+          scope: FERN,
+          batchId: "b-next",
+          batchSize: 1,
+          cursor: retry.nextCursor!,
+          now: 152,
+        }),
+      isErr("conflict"),
+    );
+
+    const reader = team(db, writer, full);
+    assert.equal(reader.get({ scope: FERN, topic: "ep/clk-3" }).id, e3.id);
+    assert.throws(() => reader.get({ scope: FERN, topic: "ep/clk-2" }), isErr("missing"));
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
