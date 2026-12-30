@@ -52,6 +52,7 @@ type OutcomeRow = {
 
 type WatermarkRow = {
   effectiveEvidenceAlias: string | null;
+  effectiveEvidenceRevision: number | null;
   lastSourceSeq: number;
   lastVerifiedRev: string | null;
 };
@@ -59,6 +60,7 @@ type WatermarkRow = {
 type EvidenceWatermarkRow = {
   lastEventType: string;
   lastSourceSeq: number;
+  retired: boolean;
 };
 
 function affectedKindForEvent(eventType: string): AffectedKind | null {
@@ -119,7 +121,11 @@ class LifecycleModel {
   }
 
   effectiveAliasFor(topic: TopicRow): string {
-    return this.topicWatermarks.get(this.wmKey(topic.scope, topic.generationId))?.effectiveEvidenceAlias ?? topic.sourceRef;
+    const wm = this.topicWatermarks.get(this.wmKey(topic.scope, topic.generationId));
+    if (wm && wm.effectiveEvidenceAlias && wm.effectiveEvidenceRevision === topic.revision) {
+      return wm.effectiveEvidenceAlias;
+    }
+    return topic.sourceRef;
   }
 
   liveSearchIds(): string[] {
@@ -189,17 +195,23 @@ class LifecycleModel {
     }
 
     // Record kind- and ordering-scoped evidence watermarks even when zero current rows exist yet.
+    // Advance (lastEventType, lastSourceSeq) together only when eventSeq > lastSourceSeq; keep retirement sticky.
     const affectedKind = affectedKindForEvent(input.eventType);
     if (affectedKind) {
       const eventSeq = input.ordering?.eventSeq ?? 1;
+      const isRetirement = input.eventType === "file_renamed" || input.eventType === "file_deleted";
       for (const alias of matchingAliases) {
         const key = this.evWmKey(input.scope, alias, affectedKind);
         const cur = this.evidenceWatermarks.get(key);
-        const nextSeq = cur ? Math.max(cur.lastSourceSeq, eventSeq) : eventSeq;
-        this.evidenceWatermarks.set(key, {
-          lastEventType: input.eventType,
-          lastSourceSeq: nextSeq,
-        });
+        if (!cur || eventSeq > cur.lastSourceSeq) {
+          this.evidenceWatermarks.set(key, {
+            lastEventType: input.eventType,
+            lastSourceSeq: eventSeq,
+            retired: (cur?.retired ?? false) || isRetirement,
+          });
+        } else if (isRetirement && !cur.retired) {
+          this.evidenceWatermarks.set(key, { ...cur, retired: true });
+        }
       }
     }
 
@@ -242,6 +254,7 @@ class LifecycleModel {
       const wmKey = this.wmKey(input.scope, topic.generationId);
       const wm = this.topicWatermarks.get(wmKey) ?? {
         effectiveEvidenceAlias: null,
+        effectiveEvidenceRevision: null,
         lastSourceSeq: 0,
         lastVerifiedRev: null,
       };
@@ -410,14 +423,16 @@ class LifecycleModel {
     }
     current.availability = "active";
 
-    // Persist effective verified alias on watermark without mutating historical sourceRef/author/reviewer.
+    // Persist revision-scoped effective verified alias on watermark without mutating historical provenance.
     const wmKey = this.wmKey(input.scope, current.generationId);
     const wm = this.topicWatermarks.get(wmKey) ?? {
       effectiveEvidenceAlias: null,
+      effectiveEvidenceRevision: null,
       lastSourceSeq: 0,
       lastVerifiedRev: null,
     };
     wm.effectiveEvidenceAlias = input.freshEvidenceAlias;
+    wm.effectiveEvidenceRevision = current.revision;
     if (input.verifiedSourceSeq !== undefined) {
       wm.lastSourceSeq = Math.max(wm.lastSourceSeq, input.verifiedSourceSeq);
     }
@@ -457,10 +472,10 @@ class LifecycleModel {
     if (base > 0 && current && current.availability !== "active") {
       throw Object.assign(new Error("conflict"), { code: "conflict" });
     }
-    // Kind- and ordering-scoped evidence watermark check (unaffected kinds like decisions are not blocked).
+    // Kind- and ordering-scoped evidence watermark check with sticky retirement.
     const evWm = this.evidenceWatermarks.get(this.evWmKey(scope, pending.sourceRef, pending.kind));
     if (evWm) {
-      if (evWm.lastEventType === "file_renamed" || evWm.lastEventType === "file_deleted") {
+      if (evWm.retired) {
         throw Object.assign(new Error("conflict"), { code: "conflict" });
       }
       const observed = pending.observedSourceSeq ?? 0;
@@ -473,6 +488,14 @@ class LifecycleModel {
     pending.status = "current";
     pending.revision = base + 1;
     pending.availability = "active";
+
+    // Atomically replace generation's effective binding watermark on new revision approval.
+    this.topicWatermarks.set(this.wmKey(scope, pending.generationId), {
+      effectiveEvidenceAlias: pending.sourceRef,
+      effectiveEvidenceRevision: pending.revision,
+      lastSourceSeq: pending.observedSourceSeq ?? 0,
+      lastVerifiedRev: null,
+    });
   }
 }
 
@@ -840,6 +863,160 @@ test("lifecycle events ADR contract model enforces split authority, effective ve
     assert.equal(m.currentRows(c.scope, "proc/fresh")[0]!.availability, c.expectedFreshApprovalOutcome);
   }
 
+  // 6b. Re-review: late file_changed after file_deleted cannot clear sticky retirement on an alias.
+  {
+    const c = byId.get("late_file_changed_cannot_clear_sticky_retirement")!;
+    const m = new LifecycleModel(fixture.workspace, fixture.clockNowMs);
+    m.registry.push({
+      scope: c.scope,
+      alias: c.alias,
+      sourceType: "file",
+      repoId: c.repoId,
+      sourceId: null,
+      path: c.path,
+      priorAlias: null,
+    });
+    m.topics.push({
+      generationId: "gen-sticky",
+      scope: c.scope,
+      topic: c.topic,
+      kind: "procedure",
+      revision: 0,
+      status: "pending",
+      availability: "active",
+      sourceRef: c.alias,
+      author: "ana",
+      reviewer: "",
+      observedSourceSeq: c.deleteSeq,
+    });
+    m.applyLifecycleEvent({
+      actor: "bot",
+      actorRights: ["automate"],
+      scope: c.scope,
+      eventId: "evt-del-20",
+      payloadHash: "sha256:del-20",
+      eventType: "file_deleted",
+      repoId: c.repoId,
+      path: c.path,
+      ordering: { mode: "source_seq", eventSeq: c.deleteSeq },
+    });
+    m.applyLifecycleEvent({
+      actor: "bot",
+      actorRights: ["automate"],
+      scope: c.scope,
+      eventId: "evt-late-chg-15",
+      payloadHash: "sha256:late-chg-15",
+      eventType: "file_changed",
+      repoId: c.repoId,
+      path: c.path,
+      ordering: { mode: "source_seq", eventSeq: c.lateChangeSeq },
+    });
+    const restarted = m.restart();
+    const wm = restarted.evidenceWatermarks.get(`${fixture.workspace}\0${c.scope}\0${c.alias}\0procedure`)!;
+    assert.equal(wm.lastEventType, "file_deleted");
+    assert.equal(wm.lastSourceSeq, c.deleteSeq);
+    assert.equal(wm.retired, c.expectedRetired);
+    assert.throws(
+      () => restarted.approveProposal(c.scope, c.topic, 0),
+      (err: any) => err.code === c.expectedApprovalErrorAtDeleteSeq,
+    );
+    restarted.topics[0]!.observedSourceSeq = c.deleteSeq + 5;
+    assert.throws(
+      () => restarted.approveProposal(c.scope, c.topic, 0),
+      (err: any) => err.code === c.expectedApprovalErrorAboveDeleteSeq,
+    );
+    assert.equal(restarted.currentRows(c.scope, c.topic).length, 0);
+  }
+
+  // 6c. Re-review: reverifying rev 1 (A->B) then approving rev 2 citing C replaces effective binding with C.
+  {
+    const c = byId.get("reverify_rev1_then_approve_rev2_new_alias_replaces_effective_binding")!;
+    const m = new LifecycleModel(fixture.workspace, fixture.clockNowMs);
+    for (const [alias, path] of [
+      [c.aliasA, c.pathA],
+      [c.aliasB, c.pathB],
+      [c.aliasC, c.pathC],
+    ] as const) {
+      m.registry.push({
+        scope: c.scope,
+        alias,
+        sourceType: "file",
+        repoId: "gh:1001",
+        sourceId: null,
+        path,
+        priorAlias: null,
+      });
+    }
+    m.topics.push(
+      {
+        generationId: c.generationId,
+        scope: c.scope,
+        topic: c.topic,
+        kind: "procedure",
+        revision: 1,
+        status: "current",
+        availability: "needs_review",
+        sourceRef: c.aliasA,
+        author: "ana",
+        reviewer: "mod",
+      },
+      {
+        generationId: c.generationId,
+        scope: c.scope,
+        topic: c.topic,
+        kind: "procedure",
+        revision: 1,
+        status: "pending",
+        availability: "active",
+        sourceRef: c.aliasC,
+        author: "ana",
+        reviewer: "",
+        observedSourceSeq: c.rev2ObservedSeq,
+      },
+    );
+    m.reverifyTopic({
+      actor: "reviewer-1",
+      actorRights: ["read", "approve"],
+      evidencePermitted: true,
+      scope: c.scope,
+      topic: c.topic,
+      expectedRevision: 1,
+      freshEvidenceAlias: c.aliasB,
+      eventId: "evt-rv-rev1",
+      verifiedSourceSeq: c.reverifySeq,
+    });
+    m.approveProposal(c.scope, c.topic, 1);
+
+    const restarted = m.restart();
+    const resB = restarted.applyLifecycleEvent({
+      actor: "bot",
+      actorRights: ["automate"],
+      scope: c.scope,
+      eventId: "evt-chg-b-60",
+      payloadHash: "sha256:chg-b-60",
+      eventType: "file_changed",
+      repoId: "gh:1001",
+      path: c.pathB,
+      ordering: { mode: "source_seq", eventSeq: c.changeBSeq },
+    });
+    assert.equal(resB.outcome, c.expectedOutcomeOnB);
+    assert.equal(restarted.currentRows(c.scope, c.topic)[0]!.availability, c.expectedAvailabilityAfterB);
+
+    const resC = restarted.applyLifecycleEvent({
+      actor: "bot",
+      actorRights: ["automate"],
+      scope: c.scope,
+      eventId: "evt-chg-c-2",
+      payloadHash: "sha256:chg-c-2",
+      eventType: "file_changed",
+      repoId: "gh:1001",
+      path: c.pathC,
+      ordering: { mode: "source_seq", eventSeq: c.changeCSeq },
+    });
+    assert.equal(resC.outcome, c.expectedOutcomeOnC);
+    assert.equal(restarted.currentRows(c.scope, c.topic)[0]!.availability, c.expectedAvailabilityAfterC);
+  }
+
   // 7. Unrelated repo is a strict noop.
   {
     const c = byId.get("unrelated_repo_noop")!;
@@ -942,6 +1119,7 @@ test("lifecycle events ADR contract model enforces split authority, effective ve
     });
     m.topicWatermarks.set(`${fixture.workspace}\0${c.scope}\0gen-reopen`, {
       effectiveEvidenceAlias: null,
+      effectiveEvidenceRevision: null,
       lastSourceSeq: c.ordering.priorSeq,
       lastVerifiedRev: null,
     });
@@ -979,6 +1157,7 @@ test("lifecycle events ADR contract model enforces split authority, effective ve
     });
     m.topicWatermarks.set(`${fixture.workspace}\0${c.scope}\0gen-wm`, {
       effectiveEvidenceAlias: null,
+      effectiveEvidenceRevision: null,
       lastSourceSeq: c.ordering.priorSeq,
       lastVerifiedRev: null,
     });

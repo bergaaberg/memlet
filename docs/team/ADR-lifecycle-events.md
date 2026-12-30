@@ -17,8 +17,9 @@ Split automated lifecycle ingestion and human re-verification into **separate ho
    - Validates that `freshEvidenceAlias` exists in `team_evidence_registry` for `(workspace, scope)` — rejects unregistered aliases with `TeamError("invalid")`.
    - Automation-only principals (`automate` without `approve`) are denied with `TeamError("missing")`.
    - Human reviewers (`read` + `approve`, without `automate`) succeed.
-   - Records `fresh_evidence_alias`, reviewer `actor`, `generation_id`, and `expected_revision` in the append-only lifecycle outcome table, and persists **`effective_evidence_alias = freshEvidenceAlias`** (plus updated `last_source_seq` / `last_verified_rev` when supplied) in `team_topic_watermarks` **without rewriting** historical `team_topics.source_ref`, `author`, or `reviewer`.
-   - Subsequent automated events match against `effective_evidence_alias ?? team_topics.source_ref`, so post-rename, post-reverify, post-restart events on the new alias match and transition the topic.
+   - Records `fresh_evidence_alias`, reviewer `actor`, `generation_id`, and `expected_revision` in the append-only lifecycle outcome table, and persists **`effective_evidence_alias = freshEvidenceAlias`** and **`effective_evidence_revision = expectedRevision`** (plus updated `last_source_seq` / `last_verified_rev` when supplied) in `team_topic_watermarks` **without rewriting** historical `team_topics.source_ref`, `author`, or `reviewer`.
+   - Subsequent automated events match against `(watermark.effective_evidence_revision === topic.revision && watermark.effective_evidence_alias) ? watermark.effective_evidence_alias : topic.source_ref`.
+   - When `review(approve)` promotes a new revision `R + 1` citing `pending.source_ref`, it atomically replaces the watermark's `effective_evidence_alias = pending.source_ref`, `effective_evidence_revision = R + 1`, and resets `last_source_seq = pending.observedSourceSeq ?? 0` and `last_verified_rev = NULL` so the previous revision's verified alias never overrides or drives revision `R + 1`.
 
 ## Event envelope, idempotent ledger & persisted watermarks (M5 additive schema sketch)
 
@@ -69,12 +70,13 @@ CREATE TABLE IF NOT EXISTS team_lifecycle_outcomes (
 );
 CREATE INDEX IF NOT EXISTS team_lifecycle_outcomes_gen ON team_lifecycle_outcomes(workspace, generation_id);
 
--- Persisted ordering watermarks and active verified alias per generation (survives restarts; deleted on #52 purge).
+-- Persisted ordering watermarks and active verified alias per generation & revision (survives restarts; deleted on #52 purge).
 CREATE TABLE IF NOT EXISTS team_topic_watermarks (
   workspace TEXT NOT NULL,
   scope TEXT NOT NULL,
   generation_id TEXT NOT NULL,
-  effective_evidence_alias TEXT,    -- latest human-verified alias; falls back to team_topics.source_ref when NULL
+  effective_evidence_alias TEXT,    -- latest human-verified alias for effective_evidence_revision
+  effective_evidence_revision INTEGER, -- revision to which effective_evidence_alias applies; replaced on new approval
   last_source_seq INTEGER NOT NULL DEFAULT 0,
   last_verified_rev TEXT,
   updated_at INTEGER NOT NULL,
@@ -87,8 +89,9 @@ CREATE TABLE IF NOT EXISTS team_evidence_watermarks (
   scope TEXT NOT NULL,
   alias TEXT NOT NULL,
   affected_kind TEXT NOT NULL CHECK(affected_kind IN ('working', 'procedure')),
-  last_event_type TEXT NOT NULL,    -- 'pr_merged' | 'issue_closed' | 'file_changed' | 'file_deleted' | 'file_renamed'
+  last_event_type TEXT NOT NULL,    -- advanced together with last_source_seq only when event_seq > last_source_seq
   last_source_seq INTEGER NOT NULL DEFAULT 0,
+  retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0, 1)), -- sticky once file_deleted or file_renamed arrives
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (workspace, scope, alias, affected_kind)
 );
@@ -113,7 +116,8 @@ Every call executes inside one synchronous write transaction (`atomic(db, true, 
 5. Record kind-scoped `team_evidence_watermarks` for every matched alias **even when zero current topic rows exist yet**:
    - `pr_merged` / `issue_closed` → `affected_kind = 'working'`
    - `file_changed` / `file_deleted` / `file_renamed` → `affected_kind = 'procedure'`
-6. Resolve each current topic's active binding as `effectiveAlias = watermark.effective_evidence_alias ?? topic.source_ref`.
+   - **Ordered update rule:** Only advance `(last_event_type, last_source_seq)` **together** when `event_seq > last_source_seq` (a late event never overwrites a newer `last_event_type`). Set `retired = retired OR (event_type IN ('file_deleted', 'file_renamed'))` so retirement is **sticky** for that immutable alias.
+6. Resolve each current topic's active binding as `effectiveAlias = (wm.effective_evidence_revision === topic.revision && wm.effective_evidence_alias) ? wm.effective_evidence_alias : topic.source_ref`.
 7. Apply transitions using persisted `team_topic_watermarks`, update `team_topics.availability` (never modifying `status='current'` or `revision`), insert `team_lifecycle_events` + per-generation `team_lifecycle_outcomes` + updated watermarks, and commit. FTS triggers withdraw non-`active` rows automatically; `rebuildTeamIndex(db)` produces identical visibility.
 
 ### Freshness guard & stale pending proposals
@@ -122,8 +126,9 @@ Because availability changes leave `revision` unchanged, today's `base === curre
 - Reject with `TeamError("conflict")` if `base > 0` and the current topic's `availability !== "active"`.
 - Look up `team_evidence_watermarks` for `(workspace, scope, proposal.sourceRef, proposal.kind)`:
   - **Unaffected kinds are never blocked:** e.g., a `decision` or `fact` proposal citing a merged PR has no `'working'` watermark match and approves cleanly.
-  - **Retired bindings (`file_renamed` or `file_deleted`):** reject with `TeamError("conflict")` regardless of `base` or sequence (including `base === 0` with no current row yet). Reviewer must propose or re-verify against fresh evidence (e.g., the newly minted alias).
+  - **Retired bindings (`wm.retired === 1`, set stickily by `file_renamed` or `file_deleted`):** reject with `TeamError("conflict")` regardless of `base`, later non-retirement events, or `observedSourceSeq` (including `base === 0` with no current row yet). Reviewer must propose or re-verify against fresh evidence (e.g., the newly minted alias).
   - **Ordering check (`pr_merged`, `issue_closed`, `file_changed`):** reject with `TeamError("conflict")` if `wm.last_source_seq > proposal.observedSourceSeq`. Proposals observed at `>= wm.last_source_seq` reflect the newer state and may be approved.
+- **On successful approval of revision `R + 1`:** atomically replace `team_topic_watermarks` for the generation with `effective_evidence_alias = proposal.sourceRef`, `effective_evidence_revision = R + 1`, `last_source_seq = proposal.observedSourceSeq ?? 0`, and `last_verified_rev = NULL` so the new binding exclusively governs revision `R + 1`.
 
 Both transaction orders are atomic and yield at most one current revision matching `rebuildTeamIndex(db)`:
 - **Invalidation/rename first → approval second** (`base = 1` or `base = 0`): `review(approve)` sees non-`active` current availability or the matching kind/ordering/retired watermark and fails with `TeamError("conflict")`. The pending proposal remains `pending`.
