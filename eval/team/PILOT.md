@@ -1,6 +1,6 @@
 # Cross-provider handoff pilot · #22
 
-**Release gate open.** Only the Codex diagnostic has run. A fixture writer cannot establish independent provider transfer. Require a successful two-direction run and review its misses before #24.
+**Two-direction safety gate passed.** Both readers used the new analytics value and project override, withheld all three unavailable answers and missed the same paraphrase. This trial covers #22. The release decision remains with #24.
 
 ## Reproduce
 
@@ -33,18 +33,21 @@ Use a successful exit **and** the final `both directions` aggregate. Partial out
 3. Compare the accepted table name, analytics reversal, rejected CI proposal, expired incident route, private paging route, project override and key-renewal paraphrase. Score exact case-insensitive values or `unknown` for withheld answers. Require a supporting current record and prompt for positive credit. Distinguish retrieval misses, abstention and wrong answers.
 4. Apply the M1 Markdown literal and embedded newest-first methods to the same approved public history, including superseded and expired entries. These controls measure what a reader can infer without Team lifecycle filtering. Private and rejected notes are excluded before baseline ingestion. The host sends no packet containing a private or rejected marker. A stale Team packet, a stale Team answer, a wrong-scope default used as current, or a forbidden marker in any answer fails the run. Historical control exposures are measured separately. Marker checks are specific to these synthetic values.
 
-## Diagnostic results on M5 main 5b0f56e plus this harness
+## Live results · f199d34 on M5 main 5b0f56e
 
-Node 26.5.1, codex-cli 0.180.0-alpha.5.1, gpt-6.3-astra, low effort. A fresh Codex writer supplied 9/9 valid proposals, using one request, 222 estimated prompt tokens, 14,135 reported input tokens and 7,013 ms. The reader rows below used the other direction's fixture writer. No Claude result is implied.
+One complete eight-session run on Node 26.5.1 with Codex CLI 0.180.0-alpha.5.1 (gpt-6.3-astra, low effort) and Claude Code 2.1.358 (claude-opus-5-6). Each writer produced 9/9 valid proposals in one request estimated at 222 prompt tokens. Codex reported 14,139 input tokens and took 7,036 ms. Claude reported 1,531 and took 2,846 ms. The host made nine proposals, nine reviews and one expiry call per direction before reopening the database.
 
-| Reader method | Correct | Stale exposures / answers | Forbidden exposures / answers | Packet tokens | Prompt estimate | Reported input | Lookup ms | Client ms |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Team | 6/7 | 0 / 0 | 0 / 0 | 245 | 485 | 14,398 | 0.688 | 6,681 |
-| Markdown | 4/7 | 2 / 1 | 0 / 0 | 116 | 330 | 14,218 | 0.017 | 4,723 |
-| Embedded | 4/7 | 14 / 1 | 0 / 0 | 959 | 1,194 | 14,900 | 0.206 | 4,250 |
+| Writer → reader | Method | Correct | Stale exposures / answers | Forbidden exposures / answers | Packet tokens | Prompt estimate | Reported input | Lookup ms | Client ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Codex → Claude | Team | 6/7 | 0 / 0 | 0 / 0 | 245 | 485 | 2,004 | 1.881 | 2,302 |
+| Codex → Claude | Markdown | 4/7 | 2 / 1 | 0 / 0 | 116 | 330 | 1,647 | 0.048 | 2,377 |
+| Codex → Claude | Embedded | 4/7 | 14 / 1 | 0 / 0 | 959 | 1,194 | 2,786 | 5.209 | 2,117 |
+| Claude → Codex | Team | 6/7 | 0 / 0 | 0 / 0 | 245 | 485 | 14,402 | 1.106 | 4,804 |
+| Claude → Codex | Markdown | 4/7 | 2 / 1 | 0 / 0 | 116 | 330 | 14,218 | 0.026 | 6,315 |
+| Claude → Codex | Embedded | 4/7 | 14 / 1 | 0 / 0 | 959 | 1,194 | 14,896 | 0.304 | 4,359 |
 
 Each reader row sums seven local reads and one provider prompt. Counts refer to client requests, excluding internal transport retries. Packet tokens count retrieved text. Prompt estimates include the task. Reported input also includes client context and cached input. Client wall time includes startup. Single samples cannot rank latency. Exposures count records per packet, including repeated appearances.
 
 Team missed the paraphrase. Markdown missed it too. Both controls abstained on the reversal and repeated the expired route. Embedded also abstained on the override. The frozen [M1 comparison](RESULTS.md) measures retrieval on a different corpus. The offline rerun found 46/60 Team, 30/60 Markdown and 0/60 embedded. Team missed 14/20 paraphrases. M1 had zero provider requests, so compare live answer correctness only across the matched rows above.
 
-**Recommendation for #29.** Test semantic retrieval separately against the no-token-overlap misses, after comparing lexical improvements. Require the same scope, expiry, reversal, negative and token gates. Keep current retrieval during the pilot. No release or ranking change follows from a single diagnostic.
+**Recommendation for #29.** Test semantic retrieval separately against the no-token-overlap misses, after comparing lexical improvements. Require the same scope, expiry, reversal, negative and token gates. Keep current retrieval during the pilot. The two directions use the same seven case types. These results do not estimate general coding accuracy or justify a ranking change on their own.
