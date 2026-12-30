@@ -197,7 +197,10 @@ function validatePropose(args) {
 export function createTeamMcpHandler(client, options = {}) {
     const version = options.serverVersion ?? "0.2.0";
     async function handleToolCall(id, params) {
-        if (!isPlainObject(params) || !isString(params.name) || !hasOnlyKeys(params, ["name", "arguments"])) {
+        if (!isPlainObject(params) || !isString(params.name) || !hasOnlyKeys(params, ["name", "arguments", "_meta"])) {
+            return rpcError(id, -32602, "Invalid params");
+        }
+        if (params._meta !== undefined && !isPlainObject(params._meta)) {
             return rpcError(id, -32602, "Invalid params");
         }
         const rawArgs = params.arguments === undefined ? {} : params.arguments;

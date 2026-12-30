@@ -275,6 +275,150 @@ test("stdio MCP server exposes only 4 bounded tools and matches service fixtures
   assert.equal(readerMcp.getStderr(), "");
 });
 
+test("MCP server binds config credentials to origin, redacts malformed config, accepts _meta, and bounds split stdin frames", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "memlet-mcp-sec-"));
+  const receivedRequests: { url: string; auth: string | null; body: string }[] = [];
+  const srv = await startServer(async (req) => {
+    const body = await req.text();
+    receivedRequests.push({
+      url: new URL(req.url).pathname,
+      auth: req.headers.get("authorization"),
+      body,
+    });
+    return new Response(JSON.stringify({ orientation: [], results: [], prompt: "", tokens: 0 }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  });
+  t.after(async () => {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  async function runOneShot(env: Record<string, string>) {
+    const child = spawn(process.execPath, [mcpBin], {
+      env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", ...env },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += String(chunk)));
+    child.stderr.on("data", (chunk) => (stderr += String(chunk)));
+    child.stdin.end();
+    const exitCode = await new Promise<number | null>((resolve) => child.once("close", resolve));
+    return { exitCode, stdout, stderr };
+  }
+
+  // 1. Origin binding: scheme, host, and port changes fail before any HTTP request.
+  const primaryToken = "synthetic-mcp-primary-token-777";
+  const cfgPath = join(dir, "team.json");
+  writeFileSync(cfgPath, JSON.stringify({ url: srv.url, token: primaryToken }), { mode: 0o600 });
+  chmodSync(cfgPath, 0o600);
+  const srvUrl = new URL(srv.url);
+  for (const overrideUrl of [
+    "https://staging.invalid",
+    `https://${srvUrl.host}`,
+    `http://${srvUrl.hostname}:${Number(srvUrl.port) + 1}`,
+  ]) {
+    const res = await runOneShot({ MEMLET_TEAM_CONFIG: cfgPath, MEMLET_TEAM_URL: overrideUrl });
+    assert.notEqual(res.exitCode, 0, overrideUrl);
+    assert.equal(res.stdout, "", overrideUrl);
+    assert.equal(JSON.parse(res.stderr).code, "origin_mismatch", overrideUrl);
+    assert.ok(!res.stderr.includes(primaryToken), `${overrideUrl}: leaked token`);
+  }
+  assert.equal(receivedRequests.length, 0);
+
+  // Same-origin path override keeps using config token.
+  const sameOriginMcp = spawnMcp({ MEMLET_TEAM_CONFIG: cfgPath, MEMLET_TEAM_URL: `${srv.url}/nested` });
+  const orientSame = await sameOriginMcp.request("tools/call", {
+    name: "memlet_orient",
+    arguments: { scopes: ["team"] },
+    _meta: { progressToken: "progress" },
+  });
+  await sameOriginMcp.close();
+  assert.equal((orientSame.result as { isError?: boolean }).isError, undefined);
+  assert.equal(receivedRequests.length, 1);
+  assert.equal(receivedRequests[0]!.url, "/nested/v1/orient");
+  assert.equal(receivedRequests[0]!.auth, `Bearer ${primaryToken}`);
+  // _meta must never be forwarded into the HTTP service payload.
+  assert.deepEqual(JSON.parse(receivedRequests[0]!.body), { scopes: ["team"] });
+
+  // Invalid _meta inside arguments or non-object params._meta still returns -32602.
+  const metaCheckMcp = spawnMcp({ MEMLET_TEAM_CONFIG: cfgPath });
+  const badArgMeta = await metaCheckMcp.request("tools/call", {
+    name: "memlet_orient",
+    arguments: { scopes: ["team"], _meta: { progressToken: "nope" } },
+  });
+  assert.equal((badArgMeta.error as { code: number }).code, -32602);
+  const badParamMeta = await metaCheckMcp.request("tools/call", {
+    name: "memlet_orient",
+    arguments: { scopes: ["team"] },
+    _meta: "not-an-object",
+  });
+  assert.equal((badParamMeta.error as { code: number }).code, -32602);
+
+  // Cross-origin override WITH explicit replacement token succeeds using the replacement token.
+  const replacementToken = "replacement-token-555";
+  const replacedMcp = spawnMcp({
+    MEMLET_TEAM_CONFIG: cfgPath,
+    MEMLET_TEAM_URL: srv.url.replace("127.0.0.1", "localhost"),
+    MEMLET_TEAM_TOKEN: replacementToken,
+  });
+  const replacedRes = await replacedMcp.request("tools/call", {
+    name: "memlet_orient",
+    arguments: { scopes: ["team"] },
+  });
+  await replacedMcp.close();
+  assert.equal((replacedRes.result as { isError?: boolean }).isError, undefined);
+  assert.equal(receivedRequests[1]!.auth, `Bearer ${replacementToken}`);
+
+  // 2. Redacted config parse errors (unquoted sentinel token must never appear).
+  const sentinel = "SENTINEL_UNQUOTED_TOKEN_XYZ";
+  const badCfgPath = join(dir, "bad.json");
+  writeFileSync(badCfgPath, `{ "url": "${srv.url}", "token": ${sentinel} }`, { mode: 0o600 });
+  chmodSync(badCfgPath, 0o600);
+  const badCfgRes = await runOneShot({ MEMLET_TEAM_CONFIG: badCfgPath });
+  assert.notEqual(badCfgRes.exitCode, 0);
+  assert.equal(badCfgRes.stdout, "");
+  assert.equal(JSON.parse(badCfgRes.stderr).code, "invalid_config");
+  assert.ok(!badCfgRes.stderr.includes("SENTINEL"));
+  assert.ok(!badCfgRes.stderr.includes("XYZ"));
+  assert.ok(!badCfgRes.stdout.includes("SENTINEL"));
+
+  // 3. Bounded stdin framing across split chunks and multibyte UTF-8.
+  const chunkA = Buffer.from('{"jsonrpc":"2.0","id":99,"method":"ping","pad":"' + "ø".repeat(20_000), "utf8");
+  const chunkB = Buffer.from("🔥".repeat(8_000) + '"}\n', "utf8"); // total > 65,536 bytes
+  const validPrefix = Buffer.from('{"jsonrpc":"2.0","id":100,"method":"ping","note":"', "utf8");
+  const fireBytes = Buffer.from("🔥", "utf8"); // 4-byte UTF-8 sequence split mid-codepoint
+  const validSuffix = Buffer.from('"}\n', "utf8");
+
+  const child = spawn(process.execPath, [mcpBin], {
+    env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", MEMLET_TEAM_CONFIG: cfgPath },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let frameStdout = "";
+  let frameStderr = "";
+  child.stdout.on("data", (c) => (frameStdout += String(c)));
+  child.stderr.on("data", (c) => (frameStderr += String(c)));
+  child.stdin.write(chunkA);
+  child.stdin.write(chunkB);
+  child.stdin.write(validPrefix);
+  child.stdin.write(fireBytes.subarray(0, 2));
+  child.stdin.write(fireBytes.subarray(2));
+  child.stdin.write(validSuffix);
+  child.stdin.end();
+  await new Promise<void>((resolve) => child.once("close", () => resolve()));
+  await metaCheckMcp.close();
+
+  const lines = frameStdout.trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+  assert.equal(lines.length, 2, `expected 1 too-large error + 1 ping ok, got ${frameStdout}`);
+  assert.equal(lines[0]!.id, null);
+  assert.equal((lines[0]!.error as { code: number }).code, -32600);
+  assert.equal(lines[1]!.id, 100);
+  assert.deepEqual(lines[1]!.result, {});
+  assert.equal(frameStderr, "");
+});
+
 test("src/team/mcp.ts avoids node:* and cloudflare:* imports", () => {
   const source = readFileSync(new URL("../src/team/mcp.ts", import.meta.url), "utf8");
   assert.doesNotMatch(source, /from\s+["'](?:node|cloudflare):/);
