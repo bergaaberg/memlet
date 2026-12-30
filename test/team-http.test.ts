@@ -526,6 +526,141 @@ test("teamHttpClient rejects malformed or mismatched HTTP 200 responses without 
   }
 });
 
+test("HTTP client matches direct service scope precedence with and without denied scopes", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  migrateTeam(db);
+  t.after(() => db.close());
+
+  const adminPolicy: Policy = { allows: () => true, evidence: () => true };
+  const admin = team(db, { actor: "admin", client: "seed" }, adminPolicy);
+  const pins: { scope: string; topic: string }[] = [{ scope: "team", topic: key.topic }];
+  const privDraft = admin.propose({ ...draft, scope: "private/author", request: "p1", summary: "Private", source: { scope: "private/author", ref: "n/1" } });
+  admin.review({ scope: "private/author", id: privDraft.id, base: 0, action: "approve", reason: "ok" });
+  const teamDraft = admin.propose({ ...draft, scope: "team", request: "t1", summary: "Team one day.", source: { scope: "team", ref: "pr/1" } });
+  const teamHit = admin.review({ scope: "team", id: teamDraft.id, base: 0, action: "approve", reason: "ok" });
+  const projDraft = admin.propose({ ...draft, scope: key.scope, request: "f1", summary: "Project one hour.", source: { scope: key.scope, ref: "pr/2" } });
+  const projHit = admin.review({ scope: key.scope, id: projDraft.id, base: 0, action: "approve", reason: "ok" });
+
+  const readerPolicy: Policy = {
+    allows: (_, scope, right) => right === "read" && (scope === "team" || scope === key.scope),
+    evidence: () => true,
+  };
+  const direct = team(db, { actor: "reader", client: "direct" }, readerPolicy, pins);
+  const http = teamHttpClient({
+    baseUrl: "http://127.0.0.1",
+    fetch: (input, init) =>
+      teamHttpHandler(() => team(db, { actor: "reader", client: "http" }, readerPolicy, pins))(new Request(input, init)),
+  });
+
+  for (const input of [
+    { scopes: [key.scope, "team"], query: key.topic, limit: 2 },
+    { scopes: [key.scope, "team"], query: key.topic, limit: 1 },
+    { scopes: ["team", key.scope], query: key.topic, limit: 2 },
+    { scopes: ["team", key.scope], query: key.topic, limit: 1 },
+    { scopes: ["private/author", key.scope, "team", key.scope], query: key.topic, limit: 2 },
+  ]) {
+    assert.deepEqual(await http.search(input), JSON.parse(JSON.stringify(direct.search(input))));
+  }
+  assert.equal((await http.search({ scopes: [key.scope, "team"], query: key.topic, limit: 1 })).results[0]!.id, projHit.id);
+  assert.equal((await http.search({ scopes: ["team", key.scope], query: key.topic, limit: 1 })).orientation[0]!.id, teamHit.id);
+});
+
+test("teamHttpClient classifies transient transport resets without leaking raw errors, preserves AbortError and unknown errors", async () => {
+  const token = "secret-http-token-xyz";
+  const secretDetail = "secret-reset-detail";
+
+  for (const code of ["ECONNRESET", "ETIMEDOUT", "EPIPE", "UND_ERR_SOCKET"]) {
+    const client = teamHttpClient({
+      baseUrl: "http://127.0.0.1",
+      headers: { authorization: `Bearer ${token}` },
+      fetch: async () => {
+        throw new TypeError(`fetch failed ${secretDetail}`, {
+          cause: Object.assign(new Error(`socket ${code} ${secretDetail}`), { code }),
+        });
+      },
+    });
+    await assert.rejects(
+      () => client.propose(draft),
+      (err: unknown) => {
+        assert.ok(err instanceof TeamHttpError);
+        assert.equal(err.status, 0);
+        assert.equal(err.code, "transport_error");
+        assert.equal(err.retryable, true);
+        assert.ok(!err.message.includes(secretDetail));
+        assert.ok(!err.message.includes(token));
+        return true;
+      },
+    );
+  }
+
+  // AbortError propagates directly.
+  const abortErr = new DOMException("aborted", "AbortError");
+  const abortClient = teamHttpClient({
+    baseUrl: "http://127.0.0.1",
+    fetch: async () => {
+      throw abortErr;
+    },
+  });
+  await assert.rejects(() => abortClient.propose(draft), (err: unknown) => err === abortErr);
+
+  // AbortError while reading a non-2xx response stream propagates directly (429 and 500).
+  for (const status of [429, 500]) {
+    const streamAbort = new DOMException(`aborted ${status}`, "AbortError");
+    const streamAbortClient = teamHttpClient({
+      baseUrl: "http://127.0.0.1",
+      fetch: async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(streamAbort);
+            },
+          }),
+          { status, headers: { "content-type": "application/json" } },
+        ),
+    });
+    await assert.rejects(() => streamAbortClient.propose(draft), (err: unknown) => err === streamAbort);
+  }
+
+  // Malformed non-JSON error body keeps HTTP status fallback.
+  const badJsonErrClient = teamHttpClient({
+    baseUrl: "http://127.0.0.1",
+    fetch: async () => new Response("not-json", { status: 500, headers: { "content-type": "text/plain" } }),
+  });
+  await assert.rejects(
+    () => badJsonErrClient.propose(draft),
+    (err: unknown) =>
+      err instanceof TeamHttpError && err.status === 500 && err.code === "internal" && err.retryable === true,
+  );
+
+  // Unknown TypeError without transient code is not misclassified as retryable.
+  const unknownErr = new TypeError("invalid header value");
+  const unknownClient = teamHttpClient({
+    baseUrl: "http://127.0.0.1",
+    fetch: async () => {
+      throw unknownErr;
+    },
+  });
+  await assert.rejects(() => unknownClient.propose(draft), (err: unknown) => err === unknownErr);
+
+  // 401 is non-retryable; 503 is retryable.
+  const unauthClient = teamHttpClient({
+    baseUrl: "http://127.0.0.1",
+    fetch: async () => new Response(JSON.stringify({ code: "unauthorized" }), { status: 401 }),
+  });
+  await assert.rejects(
+    () => unauthClient.propose(draft),
+    (err: unknown) => err instanceof TeamHttpError && err.status === 401 && err.retryable === false,
+  );
+  const busyClient = teamHttpClient({
+    baseUrl: "http://127.0.0.1",
+    fetch: async () => new Response(JSON.stringify({ code: "internal" }), { status: 503 }),
+  });
+  await assert.rejects(
+    () => busyClient.propose(draft),
+    (err: unknown) => err instanceof TeamHttpError && err.status === 503 && err.retryable === true,
+  );
+});
+
 test("src/team/http.ts avoids node:* and cloudflare:* imports", () => {
   const source = readFileSync(new URL("../src/team/http.ts", import.meta.url), "utf8");
   assert.doesNotMatch(source, /from\s+["'](?:node|cloudflare):/);

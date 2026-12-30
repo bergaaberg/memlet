@@ -160,14 +160,48 @@ try {
   const obsolete = await reader.search({ scopes, query: "seven" });
   check(obsolete);
   assert.equal(obsolete.results.length, 0);
-  const tight = await reader.search({ scopes, query: topic, limit: 1 });
-  check(tight);
-  console.log(
-    "Exact topic with limit 1, team requested before project:",
-    tight.results.map((h) => h.scope),
+  const tightTeam = await reader.search({ scopes: ["team", scope], query: topic, limit: 1 });
+  check(tightTeam);
+  assert.deepEqual(
+    tightTeam.results.map((h) => h.id),
+    [org],
   );
-  // Diagnostic: simulate a committed HTTP write whose response never reaches fetch.
+  const tightProject = await reader.search({ scopes: [scope, "team"], query: topic, limit: 1 });
+  check(tightProject);
+  assert.deepEqual(
+    tightProject.results.map((h) => h.id),
+    [current],
+  );
+  const bothTeamFirst = await reader.search({ scopes: ["team", scope], query: topic, limit: 2 });
+  check(bothTeamFirst);
+  assert.deepEqual(
+    bothTeamFirst.results.map((h) => [h.scope, h.id]),
+    [
+      ["team", org],
+      [scope, current],
+    ],
+  );
+  const bothProjectFirst = await reader.search({ scopes: [scope, "team"], query: topic, limit: 2 });
+  check(bothProjectFirst);
+  assert.deepEqual(
+    bothProjectFirst.results.map((h) => [h.scope, h.id]),
+    [
+      [scope, current],
+      ["team", org],
+    ],
+  );
+  const withDeniedPrivate = await reader.search({ scopes, query: topic, limit: 2 });
+  assert.deepEqual(withDeniedPrivate, bothTeamFirst);
+  // Regression: simulate reset before dispatch and lost response after committed HTTP write.
   const author = { baseUrl, headers: { authorization: "Bearer fixture-author" } };
+  const resetBefore = teamHttpClient({
+    ...author,
+    fetch: async () => {
+      throw new TypeError("fetch failed", {
+        cause: Object.assign(new Error("connection reset before dispatch"), { code: "ECONNRESET" }),
+      });
+    },
+  });
   const interrupted = teamHttpClient({
     ...author,
     fetch: async (url, init) => {
@@ -191,16 +225,32 @@ try {
       source: { scope, ref: "pr/4" },
     },
   } as const;
+  let beforeKey = "";
+  await assert.rejects(
+    () => taskFinish(resetBefore, finish),
+    (err) => {
+      assert.ok(err instanceof WorkflowRetryError);
+      assert.equal(err.code, "transport_error");
+      assert.equal(err.retryable, true);
+      beforeKey = err.request;
+      return true;
+    },
+  );
+  let afterKey = "";
   await assert.rejects(
     () => taskFinish(interrupted, finish),
     (err) => {
       assert.ok(err instanceof WorkflowRetryError);
-      console.log("Simulated lost HTTP response:", { code: err.code, retryable: err.retryable });
+      assert.equal(err.code, "transport_error");
+      assert.equal(err.retryable, true);
+      afterKey = err.request;
       return true;
     },
   );
+  assert.equal(beforeKey, afterKey);
   const replay = await taskFinish(teamHttpClient(author), finish);
   assert.equal(replay.outcome, "proposed");
+  assert.equal(replay.request, afterKey);
   assert.equal(replay.proposal.status, "pending");
   const reviewer = teamHttpClient({ baseUrl, headers: { authorization: "Bearer fixture-reviewer" } });
   assert.deepEqual(
@@ -210,23 +260,29 @@ try {
   assert.equal((await reader.get(key)).id, current);
   await reviewer.review({ scope, id: replay.proposal.id, base: 2, action: "reject", reason: "Speculative" });
   assert.equal((await reader.get(key)).id, current);
-  const pinCounts = [];
   for (let i = 0; i < 14; i++) {
     const pin = { scope, topic: "orientation/" + i };
     await write(pin, 0, "Policy " + i + ". " + "Use the project checklist before shipping. ".repeat(i < 12 ? 6 : 3));
     pins.push(pin);
-    const crowded = await reader.search({ scopes, query: topic });
-    check(crowded);
-    pinCounts.push(crowded.results.length);
+    // Project-first: winning project hit is preserved even at 13 and 14 pins.
+    const crowdedProj = await reader.search({ scopes: [scope, "team"], query: topic });
+    check(crowdedProj);
+    const projIds = [...crowdedProj.orientation, ...crowdedProj.results].map((h) => h.id);
+    assert.equal(new Set(projIds).size, projIds.length);
+    assert.equal(crowdedProj.results[0]?.id, current, `project winner missing at ${i + 1} pins`);
+    // Team-first: winning team hit is preserved even at 13 and 14 pins.
+    const crowdedTeam = await reader.search({ scopes: ["team", scope], query: topic });
+    check(crowdedTeam);
+    assert.equal(crowdedTeam.results[0]?.id, org, `team winner missing at ${i + 1} pins`);
   }
-  const crowded = await reader.search({ scopes, query: topic });
-  check(crowded);
-  console.log("Pinned context under the default budget:", {
-    tokens: crowded.tokens,
-    pins: crowded.orientation.length,
-    exactHits: crowded.results.length,
-    exactHitsByPinCount: pinCounts,
-  });
+  // When the winning exact hit is itself pinned after 14 heavy pins, it appears once in orientation.
+  pins.push(key);
+  const pinnedWinner = await reader.search({ scopes: [scope, "team"], query: topic });
+  check(pinnedWinner);
+  const pinnedIds = [...pinnedWinner.orientation, ...pinnedWinner.results].map((h) => h.id);
+  assert.equal(new Set(pinnedIds).size, pinnedIds.length);
+  assert.ok(pinnedWinner.orientation.some((h) => h.id === current));
+  assert.ok(!pinnedWinner.results.some((h) => h.id === current));
   revoked = true;
   assert.deepEqual(await reader.search({ scopes, query: topic }), {
     orientation: [],
