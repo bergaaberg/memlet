@@ -517,7 +517,8 @@ export function teamHttpClient(options: TeamHttpClientOptions): AsyncTeam {
       if (isPlainObject(payload) && typeof payload.code === "string") {
         code = payload.code;
       }
-    } catch {
+    } catch (error) {
+      if (isAbortError(error)) throw error;
       // Keep generic fallback code when error body is not JSON.
     }
     if (TEAM_ERROR_CODES.has(code)) {

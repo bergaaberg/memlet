@@ -484,6 +484,24 @@ test("taskFinish recovers from HTTP ECONNRESET before dispatch and after commit 
   });
   await assert.rejects(() => taskFinish(abortClient, finishInput), (err: unknown) => err === abortErr);
 
+  // AbortError while reading non-2xx (429 and 500) error streams propagates directly, never as WorkflowRetryError.
+  for (const status of [429, 500]) {
+    const streamAbort = new DOMException(`cancelled ${status}`, "AbortError");
+    const streamAbortClient = teamHttpClient({
+      baseUrl: "http://127.0.0.1",
+      fetch: async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(streamAbort);
+            },
+          }),
+          { status, headers: { "content-type": "application/json" } },
+        ),
+    });
+    await assert.rejects(() => taskFinish(streamAbortClient, finishInput), (err: unknown) => err === streamAbort);
+  }
+
   const unknownClient = teamHttpClient({
     baseUrl: "http://127.0.0.1",
     fetch: async () => {

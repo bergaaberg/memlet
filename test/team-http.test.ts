@@ -564,6 +564,35 @@ test("teamHttpClient classifies transient transport resets without leaking raw e
   });
   await assert.rejects(() => abortClient.propose(draft), (err: unknown) => err === abortErr);
 
+  // AbortError while reading a non-2xx response stream propagates directly (429 and 500).
+  for (const status of [429, 500]) {
+    const streamAbort = new DOMException(`aborted ${status}`, "AbortError");
+    const streamAbortClient = teamHttpClient({
+      baseUrl: "http://127.0.0.1",
+      fetch: async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(streamAbort);
+            },
+          }),
+          { status, headers: { "content-type": "application/json" } },
+        ),
+    });
+    await assert.rejects(() => streamAbortClient.propose(draft), (err: unknown) => err === streamAbort);
+  }
+
+  // Malformed non-JSON error body keeps HTTP status fallback.
+  const badJsonErrClient = teamHttpClient({
+    baseUrl: "http://127.0.0.1",
+    fetch: async () => new Response("not-json", { status: 500, headers: { "content-type": "text/plain" } }),
+  });
+  await assert.rejects(
+    () => badJsonErrClient.propose(draft),
+    (err: unknown) =>
+      err instanceof TeamHttpError && err.status === 500 && err.code === "internal" && err.retryable === true,
+  );
+
   // Unknown TypeError without transient code is not misclassified as retryable.
   const unknownErr = new TypeError("invalid header value");
   const unknownClient = teamHttpClient({

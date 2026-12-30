@@ -444,7 +444,9 @@ export function teamHttpClient(options) {
                 code = payload.code;
             }
         }
-        catch {
+        catch (error) {
+            if (isAbortError(error))
+                throw error;
             // Keep generic fallback code when error body is not JSON.
         }
         if (TEAM_ERROR_CODES.has(code)) {
