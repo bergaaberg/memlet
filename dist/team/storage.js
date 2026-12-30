@@ -140,6 +140,32 @@ CREATE TABLE IF NOT EXISTS team_evidence_watermarks (
   non_seq_dirty INTEGER NOT NULL DEFAULT 0 CHECK(non_seq_dirty IN (0, 1)),
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (workspace, scope, alias, affected_kind)
+);
+
+CREATE TABLE IF NOT EXISTS team_purge_outbox (
+  ledger_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  workspace_id TEXT NOT NULL,
+  generation_id TEXT NOT NULL UNIQUE,
+  scope_hash TEXT NOT NULL,
+  target_kind TEXT NOT NULL CHECK(target_kind IN ('topic_generation', 'scope')),
+  purged_at INTEGER NOT NULL,
+  actor_hash TEXT NOT NULL,
+  confirmation_hash TEXT NOT NULL,
+  fence_epoch INTEGER NOT NULL,
+  delivered_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS team_purge_requests (
+  workspace_id TEXT NOT NULL,
+  scope_hash TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  target_kind TEXT NOT NULL CHECK(target_kind IN ('topic_generation', 'scope')),
+  generations_json TEXT NOT NULL,
+  counts_json TEXT NOT NULL,
+  outbox_seqs_json TEXT NOT NULL,
+  purged_at INTEGER NOT NULL,
+  PRIMARY KEY (workspace_id, scope_hash, request_id)
 );`;
 const generationTriggers = `
 CREATE TRIGGER IF NOT EXISTS team_topics_require_gen_insert
