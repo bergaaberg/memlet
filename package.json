@@ -27,10 +27,15 @@
     "./team/cli": {
       "types": "./dist/team/cli.d.ts",
       "default": "./dist/team/cli.js"
+    },
+    "./team/mcp": {
+      "types": "./dist/team/mcp.d.ts",
+      "default": "./dist/team/mcp.js"
     }
   },
   "bin": {
-    "memlet-team": "./bin/memlet-team.mjs"
+    "memlet-team": "./bin/memlet-team.mjs",
+    "memlet-team-mcp": "./bin/memlet-team-mcp.mjs"
   },
   "files": [
     "dist",

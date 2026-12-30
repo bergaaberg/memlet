@@ -97,6 +97,36 @@ Credentials are read from `MEMLET_TEAM_TOKEN` (with `MEMLET_TEAM_URL` / `--url`)
 
 Run `node --test test/team-cli.test.ts` to execute the cross-process CLI handoff suite.
 
+## Stdio MCP adapter
+
+The `memlet-team-mcp` stdio server (`bin/memlet-team-mcp.mjs`, backed by runtime-agnostic `src/team/mcp.ts` exported as `memlet/team/mcp`) wraps `teamHttpClient` over newline-delimited JSON-RPC 2.0 (`2025-03-26` and `2024-11-05`). It keeps `stdout` strictly protocol-clean and exposes only four bounded agent tools:
+
+- `memlet_orient` — curated orientation within explicit `scopes` and `budget`
+- `memlet_search` — bounded search (with orientation) within explicit `scopes`, `query`, `budget`, and `limit`
+- `memlet_get` — single current active record and permitted evidence handle
+- `memlet_propose` — submit a sourced proposal for review (does not approve or activate)
+
+Queue listing, review, restore, history, and administrative tools are intentionally **not** exposed over MCP. Read responses mark `untrustedData: true` with an explicit warning in `structuredContent` and escape angle brackets in text content.
+
+Credentials come from `MEMLET_TEAM_CONFIG` (or `~/.config/memlet/team.json`, required `chmod 600`) or `MEMLET_TEAM_URL` + `MEMLET_TEAM_TOKEN` — never embed tokens in client config files. Config-file credentials are bound to the configured URL origin: same-origin path overrides work, while overriding `MEMLET_TEAM_URL` to a different scheme, host, or port requires supplying `MEMLET_TEAM_TOKEN` explicitly.
+
+Example client configurations (no embedded credentials):
+
+```json
+{
+  "mcpServers": {
+    "memlet-team": {
+      "command": "memlet-team-mcp",
+      "env": { "MEMLET_TEAM_CONFIG": "/path/to/team.json" }
+    }
+  }
+}
+```
+
+Use the same server block in Claude Code (`.mcp.json`) and Cursor (`.cursor/mcp.json`).
+
+Run `node --test test/team-mcp.test.ts` to execute the stdio MCP protocol client suite.
+
 ## Contributor checkpoint
 
 1. Pick one unblocked story from [the epic](https://github.com/bergaaberg/memlet/issues/3). Keep transport code outside the embedded entry point. Bring changes to policy, schema, lifecycle or contract back for review.
