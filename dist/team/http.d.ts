@@ -27,7 +27,8 @@ export type TeamHttpClientOptions = {
 export declare class TeamHttpError extends Error {
     readonly status: number;
     readonly code: string;
-    constructor(status: number, code: string);
+    readonly retryable: boolean;
+    constructor(status: number, code: string, retryable?: boolean);
 }
 export declare function teamErrorStatus(code: TeamError["code"]): number;
 export declare function teamHttpHandler(authenticate: TeamAuthenticator, options?: TeamHttpOptions): (request: Request) => Promise<Response>;
