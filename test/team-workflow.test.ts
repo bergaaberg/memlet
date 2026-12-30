@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { migrateTeam, team, TeamError, type Policy, type Team } from "../src/team/index.ts";
-import { TeamHttpError, type AsyncTeam } from "../src/team/http.ts";
+import { teamHttpClient, teamHttpHandler, TeamHttpError, type AsyncTeam } from "../src/team/http.ts";
 import {
   taskFinish,
   taskStart,
@@ -358,6 +358,143 @@ test("offline two-client walkthrough example succeeds and reports bounded tokens
   assert.equal(report.clientBOutcome, "no_change");
   assert.ok(report.totalTokens > 0 && report.totalTokens <= 1500);
   assert.ok(report.totalRequests > 0);
+});
+
+test("taskFinish recovers from HTTP ECONNRESET before dispatch and after commit through teamHttpClient", async () => {
+  const db = new DatabaseSync(":memory:");
+  migrateTeam(db);
+  const policy: Policy = { allows: () => true, evidence: () => true };
+  const handler = teamHttpHandler((req) => {
+    const auth = req.headers.get("authorization");
+    if (auth === "Bearer tok-writer") return team(db, { actor: "ana", client: "http-writer" }, policy);
+    if (auth === "Bearer tok-reviewer") return team(db, { actor: "reviewer", client: "http-review" }, policy);
+    return null;
+  });
+
+  const secretDetail = "secret-econnreset-detail";
+  const baseFetch: typeof fetch = (input, init) => handler(new Request(input, init));
+  const finishInput = {
+    outcome: "propose" as const,
+    taskId: "t-http-reset",
+    proposal: {
+      scope: "project/fern",
+      topic: "db/moves",
+      kind: "decision" as const,
+      summary: "Transfer ownership through site_moves.",
+      source: { scope: "project/fern", ref: "pr/17" },
+      base: 0,
+    },
+  };
+
+  // 1. Reset before dispatch.
+  const resetBefore = teamHttpClient({
+    baseUrl: "http://127.0.0.1",
+    headers: { authorization: "Bearer tok-writer" },
+    fetch: async () => {
+      throw new TypeError(`fetch failed ${secretDetail}`, {
+        cause: Object.assign(new Error(`reset ${secretDetail}`), { code: "ECONNRESET" }),
+      });
+    },
+  });
+  let keyBefore = "";
+  await assert.rejects(
+    () => taskFinish(resetBefore, finishInput),
+    (err: unknown) => {
+      assert.ok(err instanceof WorkflowRetryError);
+      assert.equal(err.code, "transport_error");
+      assert.equal(err.retryable, true);
+      assert.ok(!err.message.includes(secretDetail));
+      assert.ok(!err.message.includes("tok-writer"));
+      keyBefore = err.request;
+      return true;
+    },
+  );
+
+  // 2. Reset AFTER real handler commits HTTP 200.
+  const resetAfter = teamHttpClient({
+    baseUrl: "http://127.0.0.1",
+    headers: { authorization: "Bearer tok-writer" },
+    fetch: async (input, init) => {
+      const response = await baseFetch(input, init);
+      assert.equal(response.status, 200);
+      await response.arrayBuffer();
+      throw new TypeError(`fetch failed ${secretDetail}`, {
+        cause: Object.assign(new Error(`reset after commit ${secretDetail}`), { code: "ECONNRESET" }),
+      });
+    },
+  });
+  let keyAfter = "";
+  await assert.rejects(
+    () => taskFinish(resetAfter, finishInput),
+    (err: unknown) => {
+      assert.ok(err instanceof WorkflowRetryError);
+      assert.equal(err.code, "transport_error");
+      assert.equal(err.retryable, true);
+      assert.ok(!err.message.includes(secretDetail));
+      keyAfter = err.request;
+      return true;
+    },
+  );
+  assert.equal(keyBefore, keyAfter);
+
+  const normalWriter = teamHttpClient({
+    baseUrl: "http://127.0.0.1",
+    headers: { authorization: "Bearer tok-writer" },
+    fetch: baseFetch,
+  });
+  const reviewer = teamHttpClient({
+    baseUrl: "http://127.0.0.1",
+    headers: { authorization: "Bearer tok-reviewer" },
+    fetch: baseFetch,
+  });
+
+  // Current knowledge stays untouched; exactly one pending proposal exists.
+  await assert.rejects(() => normalWriter.get({ scope: "project/fern", topic: "db/moves" }), new TeamError("missing"));
+  const replay = await taskFinish(normalWriter, finishInput);
+  assert.equal(replay.outcome, "proposed");
+  assert.equal(replay.request, keyAfter);
+  assert.equal(replay.proposal.status, "pending");
+  assert.deepEqual(
+    (await reviewer.listPending({ scope: "project/fern" })).map((p) => p.id),
+    [replay.proposal.id],
+  );
+
+  // Retry with changed content must conflict and stay non-retryable.
+  await assert.rejects(
+    () =>
+      taskFinish(normalWriter, {
+        ...finishInput,
+        proposal: { ...finishInput.proposal, summary: "Changed summary." },
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof WorkflowRetryError);
+      assert.equal(err.code, "conflict");
+      assert.equal(err.retryable, false);
+      return true;
+    },
+  );
+
+  // AbortError and unknown TypeError through teamHttpClient.
+  const abortErr = new DOMException("cancelled", "AbortError");
+  const abortClient = teamHttpClient({
+    baseUrl: "http://127.0.0.1",
+    fetch: async () => {
+      throw abortErr;
+    },
+  });
+  await assert.rejects(() => taskFinish(abortClient, finishInput), (err: unknown) => err === abortErr);
+
+  const unknownClient = teamHttpClient({
+    baseUrl: "http://127.0.0.1",
+    fetch: async () => {
+      throw new TypeError("unknown client error");
+    },
+  });
+  await assert.rejects(
+    () => taskFinish(unknownClient, finishInput),
+    (err: unknown) => err instanceof WorkflowRetryError && err.code === "unexpected_error" && err.retryable === false,
+  );
+  db.close();
 });
 
 test("src/team/workflow.ts avoids node:* and cloudflare:* imports", () => {

@@ -13,11 +13,45 @@ export const TEAM_HTTP_OPERATIONS = [
 export class TeamHttpError extends Error {
     status;
     code;
-    constructor(status, code) {
+    retryable;
+    constructor(status, code, retryable = false) {
         super(code);
         this.status = status;
         this.code = code;
+        this.retryable = retryable;
     }
+}
+const TRANSIENT_TRANSPORT_CODES = new Set([
+    "ECONNRESET",
+    "ECONNREFUSED",
+    "ETIMEDOUT",
+    "EPIPE",
+    "EHOSTUNREACH",
+    "ENETUNREACH",
+    "EAI_AGAIN",
+    "ENOTFOUND",
+    "UND_ERR_SOCKET",
+    "UND_ERR_CONNECT_TIMEOUT",
+    "UND_ERR_HEADERS_TIMEOUT",
+    "UND_ERR_BODY_TIMEOUT",
+    "UND_ERR_CLOSED",
+]);
+function isAbortError(error) {
+    return ((typeof DOMException !== "undefined" && error instanceof DOMException && error.name === "AbortError") ||
+        (typeof error === "object" && error !== null && error.name === "AbortError"));
+}
+function isTransientTransportError(error) {
+    if (isAbortError(error))
+        return false;
+    let current = error;
+    for (let depth = 0; depth < 4 && typeof current === "object" && current !== null; depth++) {
+        const code = current.code;
+        if (typeof code === "string" && TRANSIENT_TRANSPORT_CODES.has(code)) {
+            return true;
+        }
+        current = current.cause;
+    }
+    return false;
 }
 const ERROR_STATUS = {
     invalid: 400,
@@ -369,21 +403,37 @@ export function teamHttpClient(options) {
         }
         headers.set("content-type", "application/json");
         headers.set("accept", "application/json");
-        const response = await doFetch(`${baseUrl}${basePath}/${operation}`, {
-            method: "POST",
-            headers,
-            body: JSON.stringify(input),
-        });
+        let response;
+        try {
+            response = await doFetch(`${baseUrl}${basePath}/${operation}`, {
+                method: "POST",
+                headers,
+                body: JSON.stringify(input),
+            });
+        }
+        catch (error) {
+            if (isAbortError(error))
+                throw error;
+            if (isTransientTransportError(error)) {
+                throw new TeamHttpError(0, "transport_error", true);
+            }
+            throw error;
+        }
         if (response.ok) {
             let payload;
             try {
                 payload = await response.json();
             }
-            catch {
-                throw new TeamHttpError(response.status, "invalid_response");
+            catch (error) {
+                if (isAbortError(error))
+                    throw error;
+                if (isTransientTransportError(error)) {
+                    throw new TeamHttpError(0, "transport_error", true);
+                }
+                throw new TeamHttpError(response.status, "invalid_response", false);
             }
             if (!isValidResponse(operation, payload)) {
-                throw new TeamHttpError(response.status, "invalid_response");
+                throw new TeamHttpError(response.status, "invalid_response", false);
             }
             return payload;
         }
@@ -400,7 +450,8 @@ export function teamHttpClient(options) {
         if (TEAM_ERROR_CODES.has(code)) {
             throw new TeamError(code);
         }
-        throw new TeamHttpError(response.status, code);
+        const retryable = response.status >= 500 || response.status === 429 || response.status === 408;
+        throw new TeamHttpError(response.status, code, retryable);
     }
     return {
         propose: (input) => call("propose", input),

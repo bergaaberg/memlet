@@ -142,7 +142,7 @@ function classifyFailure(taskId: string, request: string, error: unknown): Workf
     }
   }
   if (error instanceof TeamHttpError) {
-    const retryable = error.status >= 500 || error.status === 429 || error.status === 408;
+    const retryable = error.retryable || error.status >= 500 || error.status === 429 || error.status === 408;
     return new WorkflowRetryError(
       taskId,
       request,

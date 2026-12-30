@@ -166,8 +166,16 @@ try {
     "Exact topic with limit 1, team requested before project:",
     tight.results.map((h) => h.scope),
   );
-  // Diagnostic: simulate a committed HTTP write whose response never reaches fetch.
+  // Regression: simulate reset before dispatch and lost response after committed HTTP write.
   const author = { baseUrl, headers: { authorization: "Bearer fixture-author" } };
+  const resetBefore = teamHttpClient({
+    ...author,
+    fetch: async () => {
+      throw new TypeError("fetch failed", {
+        cause: Object.assign(new Error("connection reset before dispatch"), { code: "ECONNRESET" }),
+      });
+    },
+  });
   const interrupted = teamHttpClient({
     ...author,
     fetch: async (url, init) => {
@@ -191,16 +199,32 @@ try {
       source: { scope, ref: "pr/4" },
     },
   } as const;
+  let beforeKey = "";
+  await assert.rejects(
+    () => taskFinish(resetBefore, finish),
+    (err) => {
+      assert.ok(err instanceof WorkflowRetryError);
+      assert.equal(err.code, "transport_error");
+      assert.equal(err.retryable, true);
+      beforeKey = err.request;
+      return true;
+    },
+  );
+  let afterKey = "";
   await assert.rejects(
     () => taskFinish(interrupted, finish),
     (err) => {
       assert.ok(err instanceof WorkflowRetryError);
-      console.log("Simulated lost HTTP response:", { code: err.code, retryable: err.retryable });
+      assert.equal(err.code, "transport_error");
+      assert.equal(err.retryable, true);
+      afterKey = err.request;
       return true;
     },
   );
+  assert.equal(beforeKey, afterKey);
   const replay = await taskFinish(teamHttpClient(author), finish);
   assert.equal(replay.outcome, "proposed");
+  assert.equal(replay.request, afterKey);
   assert.equal(replay.proposal.status, "pending");
   const reviewer = teamHttpClient({ baseUrl, headers: { authorization: "Bearer fixture-reviewer" } });
   assert.deepEqual(

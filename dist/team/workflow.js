@@ -65,7 +65,7 @@ function classifyFailure(taskId, request, error) {
         }
     }
     if (error instanceof TeamHttpError) {
-        const retryable = error.status >= 500 || error.status === 429 || error.status === 408;
+        const retryable = error.retryable || error.status >= 500 || error.status === 429 || error.status === 408;
         return new WorkflowRetryError(taskId, request, error.code, retryable, retryable
             ? RETRY_GUIDANCE
             : `Proposal failed (${error.code}, HTTP ${error.status}). Resolve credentials or request issue before retrying; never auto-approve.`);
