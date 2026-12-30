@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Team preview upgrades require rerunning `migrateTeam(db)` with old clients stopped. Existing rows gain `availability` (default active) and `restoredFrom` (default null). Search triggers now exclude unavailable rows. Embedded databases require no changes.
+- Reviewers can page through `listPending`. A full queue returns `full` at 100 pending items per actor per scope. UUID request keys are accepted.
+
 - Add the optional `memlet/team` entry point for reviewed, versioned topics and scoped lexical search on Node SQLite with FTS5. Run `migrateTeam(db)` only when enabling Team. No embedded schema changes. See [TEAM.md](TEAM.md).
 
 ## 0.2.0

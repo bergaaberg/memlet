@@ -16,6 +16,13 @@ export function label(value: string) {
   valid(typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._:/#-]{0,119}$/.test(value) && !looksSecret(value));
   return value;
 }
+// UUIDs are common opaque retry keys. Keep secret checks unchanged for content.
+export function requestKey(value: string) {
+  return typeof value === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+    ? value
+    : label(value);
+}
 export function prose(value: string) {
   valid(typeof value === "string" && value.length <= 560 && !refuse(value, 280, []));
   return normalize(value);

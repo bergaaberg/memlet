@@ -38,7 +38,8 @@ const privateNote: Draft = {
   source: { scope: "private/ana", ref: "note/1" },
 };
 writer.propose(privateNote);
-const { scope, id } = writer.propose(proposal);
+writer.propose(proposal);
+const [{ scope, id }] = reviewer.listPending({ scope: proposal.scope });
 const pending = reviewer.pending({ scope, id });
 assert.equal(pending.source?.ref, "pr/17");
 reviewer.review({ scope, id, base: 0, action: "approve", reason: "Reviewed the merged change." });

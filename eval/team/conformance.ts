@@ -42,7 +42,18 @@ export async function conformance(f: Fixture) {
   const search = { query: key.topic, scopes: [privateScope, key.scope] };
   assert.deepEqual((await reader.search(search)).results, []);
   await assert.rejects(async () => reader.review(approve(first)), { code: "missing" });
+  const queue = { scope: key.scope };
+  await assert.rejects(async () => reader.listPending(queue), { code: "missing" });
+  assert.deepEqual(
+    (await review.listPending(queue)).map((p) => p.id),
+    [first.id],
+  );
+  assert.equal((await review.pending({ ...queue, id: first.id })).source?.ref, "pr/17");
   await review.review(approve(first));
+  assert.deepEqual(await review.listPending(queue), []);
+  await assert.rejects(async () => write.propose({ ...draft, request: "stale" }), { code: "conflict" });
+  await assert.rejects(async () => reader.search({ ...search, limit: 0 }), { code: "invalid" });
+  assert.deepEqual((await reader.orient({ scopes: search.scopes })).orientation, []);
   await f.restart();
   const fresh = f.connect("reader");
   assert.deepEqual(
@@ -51,15 +62,13 @@ export async function conformance(f: Fixture) {
   );
   assert.equal((await fresh.get(key)).source?.ref, "pr/17");
   await assert.rejects(async () => fresh.get({ ...key, scope: privateScope }), { code: "missing" });
-  const next = await f
-    .connect("writer")
-    .propose({
-      ...draft,
-      request: "import-2",
-      base: 1,
-      summary: "Use transfer_jobs instead.",
-      source: { scope: key.scope, ref: "pr/18" },
-    });
+  const next = await f.connect("writer").propose({
+    ...draft,
+    request: "import-2",
+    base: 1,
+    summary: "Use transfer_jobs instead.",
+    source: { scope: key.scope, ref: "pr/18" },
+  });
   await f.connect("reviewer").review(approve(next));
   const packet = await fresh.search(search);
   assert.deepEqual(
@@ -67,6 +76,13 @@ export async function conformance(f: Fixture) {
     [next.id],
   );
   assert.ok(packet.tokens <= 1500 && !packet.prompt.includes(first.id));
+  assert.deepEqual(
+    (await fresh.history(key)).map((row) => row.revision),
+    [2, 1],
+  );
+  const restored = await f.connect("writer").restore({ ...key, base: 2, revision: 1, request: "restore-1" });
+  assert.equal(restored.restoredFrom, 1);
+  assert.equal((await fresh.get(key)).id, next.id);
   await f.revoke();
   assert.deepEqual((await fresh.search(search)).results, []);
   await assert.rejects(async () => fresh.get(key), { code: "missing" });

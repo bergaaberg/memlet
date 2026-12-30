@@ -42,6 +42,8 @@ export type RecordView = Key & {
     summary: string;
     base: number;
     revision: number | null;
+    restoredFrom: number | null;
+    availability: "active" | "needs_review" | "invalidated" | "archived";
     source: Evidence | null;
     author: string;
     client: string;
@@ -73,6 +75,11 @@ export type Packet = {
 };
 export interface Team {
     propose(input: Draft): RecordView;
+    listPending(input: {
+        scope: string;
+        before?: string;
+        limit?: number;
+    }): RecordView[];
     pending(input: {
         scope: string;
         id: string;
@@ -88,6 +95,6 @@ export interface Team {
     search(input: Search): Packet;
 }
 export declare class TeamError extends Error {
-    code: "invalid" | "missing" | "conflict" | "unsupported";
+    code: "invalid" | "missing" | "conflict" | "full" | "unsupported";
     constructor(code: TeamError["code"]);
 }

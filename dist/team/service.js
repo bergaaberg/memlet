@@ -1,6 +1,6 @@
 import { kinds, TeamError, } from "./contract.js";
 import { atomic, checkBackend, rows } from "./storage.js";
-import { integer, label, prose, shape, valid } from "./validation.js";
+import { integer, label, prose, requestKey, shape, valid } from "./validation.js";
 import { retrieve } from "./search.js";
 function recordId(id) {
     valid(typeof id === "string" && id.length > 0 && id.length <= 120);
@@ -42,6 +42,8 @@ export function team(db, identity, policy, pins = []) {
             summary: row.summary,
             base: row.base,
             revision: row.revision,
+            restoredFrom: row.restoredFrom,
+            availability: row.availability,
             status: row.status,
             author: row.author,
             client: row.client,
@@ -55,7 +57,7 @@ export function team(db, identity, policy, pins = []) {
     const byId = (scope, id) => found(rows(db, "SELECT * FROM team_topics WHERE scope=? AND id=?", scope, recordId(id))[0]);
     const current = ({ scope, topic }) => rows(db, "SELECT * FROM team_topics WHERE scope=? AND topic=? AND status='current'", scope, topic)[0];
     // Also used by restore, within the caller's transaction.
-    function submit(input) {
+    function submit(input, restoredFrom = null) {
         shape(input, "scope topic summary kind source base request");
         key(input, "propose");
         const { scope, topic, kind, source } = input;
@@ -64,25 +66,40 @@ export function team(db, identity, policy, pins = []) {
         const ref = label(source.ref);
         if (!visible(scope, ref))
             throw new TeamError("missing");
-        const request = label(input.request), summary = prose(input.summary), base = integer(input.base);
+        const request = requestKey(input.request), summary = prose(input.summary), base = integer(input.base);
         const prior = rows(db, "SELECT * FROM team_topics WHERE scope=? AND author=? AND client=? AND request=?", scope, actor, client, request)[0];
         if (prior) {
             match(prior.topic === topic &&
                 prior.kind === kind &&
                 prior.ref === ref &&
                 prior.summary === summary &&
-                prior.base === base);
+                prior.base === base &&
+                prior.restoredFrom === restoredFrom);
             return view(prior);
         }
         match((current(input)?.revision ?? 0) === base);
+        const [queue] = rows(db, "SELECT count(*) AS n FROM team_topics WHERE scope=? AND author=? AND status='pending'", scope, actor);
+        if (queue.n >= 100)
+            throw new TeamError("full");
         const id = crypto.randomUUID();
         db.prepare(`INSERT INTO team_topics
-      (id,scope,topic,kind,summary,sourceScope,ref,author,client,request,created,base,status)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'pending')`).run(id, scope, topic, kind, summary, scope, ref, actor, client, request, Date.now(), base);
+      (id,scope,topic,kind,summary,sourceScope,ref,author,client,request,created,base,restoredFrom,status)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')`).run(id, scope, topic, kind, summary, scope, ref, actor, client, request, Date.now(), base, restoredFrom);
         return view(byId(scope, id));
     }
     return {
         propose: (input) => atomic(db, true, () => submit(input)),
+        listPending(input) {
+            shape(input, "scope before limit");
+            const { scope, before } = input;
+            requireRight(scope, "approve");
+            const limit = integer(input.limit ?? 20, 1, 100);
+            // Expose only a proposal ID. A reviewer may have processed the cursor since the last page.
+            const cursor = before === undefined ? "" : " AND seq < (SELECT seq FROM team_topics WHERE scope=? AND id=?)";
+            const params = before === undefined ? [] : [scope, recordId(before)];
+            return rows(db, `SELECT * FROM team_topics WHERE scope=? AND status='pending'${cursor}
+        ORDER BY seq DESC LIMIT ?`, scope, ...params, limit).map(view);
+        },
         pending(input) {
             shape(input, "scope id");
             requireRight(input.scope, "approve");
@@ -114,7 +131,8 @@ export function team(db, identity, policy, pins = []) {
         get(input) {
             shape(input, "scope topic");
             key(input);
-            return view(found(current(input)));
+            const row = current(input);
+            return view(found(row?.availability === "active" ? row : undefined));
         },
         history(input) {
             shape(input, "scope topic before limit");
@@ -135,7 +153,7 @@ export function team(db, identity, policy, pins = []) {
                 kind: row.kind,
                 summary: row.summary,
                 source: { scope: row.sourceScope, ref: row.ref },
-            });
+            }, input.revision);
         }),
         orient: (input) => retrieve(db, input, pins, (scope) => allowed(scope, "read"), false),
         search: (input) => retrieve(db, input, pins, (scope) => allowed(scope, "read"), true),
