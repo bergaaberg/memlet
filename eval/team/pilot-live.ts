@@ -4,15 +4,16 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { estimateTokens } from "../../src/index.ts";
+import { models, parseSession, preflight } from "./pilot-clients.ts";
 import { audit, fixture, handoff, methods, readerPrompt, score, strings, writerPrompt, type Client } from "./pilot.ts";
 
 const mode = process.argv.slice(2).join(" ");
 if (mode !== "--live" && mode !== "--codex-smoke") {
-  console.error("Supply --live for both clients or --codex-smoke for a single-provider diagnostic.");
+  console.error("Supply --live for all three clients or --codex-smoke for a single-provider diagnostic.");
   process.exit(2);
 }
 const smoke = mode === "--codex-smoke";
-const model = "gpt-6.3-astra";
+const clients: Client[] = smoke ? ["codex"] : ["codex", "claude", "agy"];
 function run(client: Client, args: string[], cwd: string, input = "") {
   try {
     return execFileSync(client, args, {
@@ -31,37 +32,15 @@ function ask(client: Client, prompt: string) {
     const raw = client === "codex"
       ? run(client, ["exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check",
           "--no-read-memories", "--no-subagents", "--web-search", "disabled", "--sandbox", "read-only",
-          "--effort", "low", "--json", "-m", model, "-"], cwd, prompt)
-      : run(client, ["-p", "--safe-mode", "--tools", "", "--strict-mcp-config", "--no-session-persistence",
+          "--effort", "low", "--json", "-m", models.codex, "-"], cwd, prompt)
+      : client === "agy"
+      ? run(client, ["--model", models.agy, "--sandbox", "--disable-slash-commands", "--output-format",
+          "stream-json", "--print-timeout", "100s", "-p", prompt], cwd)
+      : run(client, ["-p", "--model", models.claude, "--safe-mode", "--tools", "", "--strict-mcp-config", "--no-session-persistence",
           "--output-format", "json", "--system-prompt", "Follow the user's JSON instructions exactly. No tools."], cwd, prompt);
     const elapsedMs = Math.round(performance.now() - start);
-    let answer: string, inputTokens: number, modelId: string;
-    try {
-      if (client === "codex") {
-        const events = raw.split("\n").map(line => JSON.parse(line));
-        const items = events.filter(e => e.type === "item.completed").map(e => e.item);
-        if (items.some(i => !["agent_message", "reasoning"].includes(i.type))) throw Error();
-        const messages = items.filter(i => i.type === "agent_message");
-        const turns = events.filter(e => e.type === "turn.completed");
-        if (messages.length !== 1 || turns.length !== 1) throw Error();
-        answer = messages[0].text;
-        modelId = model;
-        inputTokens = turns[0].usage.input_tokens;
-      } else {
-        const result = JSON.parse(raw);
-        const models = Object.keys(result.modelUsage);
-        if (result.is_error || result.num_turns !== 1 || models.length !== 1) throw Error();
-        modelId = models[0];
-        answer = result.result;
-        const u = result.usage;
-        inputTokens = u.input_tokens + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
-      }
-      if (!/^[\w.-]+$/.test(modelId) || !Number.isSafeInteger(inputTokens) || inputTokens <= 0 || typeof answer !== "string")
-        throw Error();
-    } catch {
-      throw Error(client + " returned unexpected session metadata or used tools.");
-    }
-    return { answer, metrics: { client, model: modelId, elapsedMs, inputTokens, promptEstimate: estimateTokens(prompt) } };
+    const { answer, inputTokens } = parseSession(client, raw);
+    return { answer, metrics: { client, model: models[client], elapsedMs, inputTokens, promptEstimate: estimateTokens(prompt) } };
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
@@ -71,29 +50,37 @@ const report = (data: object) => console.log(JSON.stringify(data));
 const root = mkdtempSync(join(tmpdir(), "memlet-pilot-"));
 try {
   const versions: Partial<Record<Client, string>> = {};
-  for (const client of ["codex", "claude"] as const) {
-    if (smoke && client === "claude") continue;
+  preflight(clients, (client, args) => run(client, args, root));
+  for (const client of clients) {
     const version = run(client, ["--version"], root).match(/\d+\.\d+\.\d+[\w.-]*/)?.[0];
     if (!version) throw Error("Unknown CLI version");
     versions[client] = version;
   }
   report({ mode, versions, node: process.version });
-  for (const writer of ["codex", "claude"] as const) {
-    const reader = writer === "claude" ? "codex" : "claude";
+  let providerRequests = 0, directions = 0;
+  const writers: Client[] = smoke ? ["codex", "claude"] : clients;
+  for (const writer of writers) {
     const { notes } = fixture(writer);
     const written = smoke && writer === "claude" ? null : ask(writer, writerPrompt(writer));
+    if (written) providerRequests++;
     const drafts = written ? strings(written.answer, notes.length) : notes.map(n => n.topic + "|" + n.text);
-    const packets = await handoff(join(root, writer + ".db"), writer, drafts);
-    for (const method of methods) audit(writer, method, packets[method]);
-    report({ writer: written ? writer : "fixture", proposals: drafts.length, ...written?.metrics });
-    if (smoke && reader === "claude") continue;
-    for (const method of methods) {
-      const data = packets[method];
-      const result = ask(reader, readerPrompt(writer, data));
-      report({ reader, method, ...result.metrics, ...score(writer, method, data, result.answer) });
+    const readers = smoke && writer === "codex" ? ["claude" as const] : clients.filter(c => c !== writer);
+    for (const reader of readers) {
+      const packets = await handoff(join(root, writer + "-" + reader + ".db"), writer, drafts, reader);
+      for (const method of methods) audit(writer, method, packets[method]);
+      const source = written ? writer : "fixture";
+      if (reader === readers[0]) report({ writer: source, proposals: drafts.length, ...written?.metrics });
+      if (smoke && reader === "claude") continue;
+      for (const method of methods) {
+        const data = packets[method];
+        const result = ask(reader, readerPrompt(writer, data));
+        providerRequests++;
+        report({ from: source, reader, method, ...result.metrics, ...score(writer, method, data, result.answer) });
+      }
+      if (written) directions++;
     }
   }
-  report({ completed: smoke ? "single-provider diagnostic only" : "both directions", providerRequests: smoke ? 4 : 8 });
+  report({ completed: smoke ? "single-provider diagnostic only" : "all directions", directions, providerRequests });
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

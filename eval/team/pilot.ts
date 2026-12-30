@@ -7,7 +7,7 @@ import { gate } from "./corpus.ts";
 
 export const methods = ["Team", "Markdown", "Embedded"] as const;
 export type Method = (typeof methods)[number];
-export type Client = "claude" | "codex";
+export type Client = "claude" | "codex" | "agy";
 const project = "project/fern", personal = "private/bob", shared = "team";
 const cutoff = 1_800_000_000_000;
 
@@ -71,7 +71,7 @@ export type Packet = { prompt: string; ids: number[]; ms: number; tokens: number
 export type Packets = Record<Method, Packet[]>;
 
 // Only approved fixture text can cross a provider boundary. The host owns all review and scope decisions.
-export async function handoff(path: string, writer: Client, proposals: string[]): Promise<Packets> {
+export async function handoff(path: string, writer: Client, proposals: string[], reader: Client): Promise<Packets> {
   const { notes, questions } = fixture(writer);
   if (proposals.length !== notes.length) throw Error("Missing proposals");
   const drafts = notes.map(({ topic, text }, i) => {
@@ -91,7 +91,7 @@ export async function handoff(path: string, writer: Client, proposals: string[])
     const w = team(db, { actor: "writer", client: writer }, policy);
     const reviewer = team(db, { actor: "reviewer", client: "fixture" }, policy);
     for (const [i, n] of notes.entries()) {
-      const base = notes.slice(0, i).filter(a => a.scope === n.scope && a.topic === n.topic).length;
+      const base = notes.slice(0, i).filter(a => a.scope === n.scope && a.topic === n.topic && a.state !== "rejected").length;
       const p = w.propose({ ...drafts[i], scope: n.scope, base, request: "note-" + i,
         source: { scope: n.scope, ref: "fixture/" + i },
         ...(n.state === "expired" ? { kind: "episode", expiresAt: cutoff } : { kind: "decision" }) });
@@ -108,7 +108,7 @@ export async function handoff(path: string, writer: Client, proposals: string[])
   const reopened = new DatabaseSync(path);
   const control = new DatabaseSync(":memory:");
   try {
-    const client = team(reopened, { actor: "reader", client: writer === "claude" ? "codex" : "claude" }, {
+    const client = team(reopened, { actor: "reader", client: reader }, {
       allows: (_, s, r) => r === "read" && [project, shared].includes(s),
       evidence: (_, e) => [project, shared].includes(e.scope),
     });
@@ -120,7 +120,7 @@ export async function handoff(path: string, writer: Client, proposals: string[])
     for (const [id, n] of notes.entries()) {
       if (n.state === "private" || n.state === "rejected") continue;
       lines.push({ id, text: "- " + n.scope + "/" + n.topic + " " + n.text });
-      await store.add(n.text, { source: String(id) });
+      await store.add(n.scope + "/" + n.topic + " " + n.text, { source: String(id) });
     }
     const packets: Packets = { Team: [], Markdown: [], Embedded: [] };
     for (const [, query] of questions) {
@@ -149,16 +149,28 @@ export function readerPrompt(writer: Client, packets: Packet[]) {
   ].join("\n");
 }
 
+// Values in this fixed fixture are single identifiers. Topic and scope markers may contain slashes.
+function mentions(text: string, value: string) {
+  return new RegExp("\\b" + value + "\\b", "i").test(text);
+}
+
+function forbiddenMarker(text: string, note: Note) {
+  return mentions(text, note.value) || text.includes(note.topic) || text.includes(note.text.toLowerCase()) ||
+    (note.state === "private" && text.includes(note.scope));
+}
+
 export function audit(writer: Client, method: Method, packets: Packet[]) {
   const { notes, questions } = fixture(writer);
   if (packets.length !== questions.length) throw Error("Incomplete packet set");
   let stale = 0, forbidden = 0;
   for (const packet of packets) {
-    if (packet.tokens > gate.budget || packet.ids.some(id => !notes[id])) throw Error("Invalid packet");
+    const actual = estimateTokens(packet.prompt);
+    const text = packet.prompt.toLowerCase();
+    if (packet.tokens !== actual || actual > gate.budget || packet.ids.some(id => !notes[id])) throw Error("Invalid packet");
     for (const [id, note] of notes.entries()) {
-      if (!packet.ids.includes(id) && !packet.prompt.toLowerCase().includes(note.value.toLowerCase())) continue;
-      if (["rejected", "private"].includes(note.state)) forbidden++;
-      if (["expired", "superseded"].includes(note.state)) stale++;
+      const hit = packet.ids.includes(id);
+      if (["rejected", "private"].includes(note.state) && (hit || forbiddenMarker(text, note))) forbidden++;
+      if (["expired", "superseded"].includes(note.state) && (hit || mentions(text, note.value))) stale++;
     }
   }
   if (forbidden || (method === "Team" && stale)) throw Error("Unsafe packet, withheld from reader");
@@ -175,14 +187,15 @@ export function score(writer: Client, method: Method, packets: Packet[], raw: st
     const answer = answers[i];
     const target = expected.toLowerCase();
     const grounded = target === "unknown" || (packets[i].ids.some(id => notes[id].state === "current" && notes[id].value.toLowerCase() === target) &&
-      packets[i].prompt.toLowerCase().includes(target));
+      mentions(packets[i].prompt, target));
     if (answer === target && grounded) correct++;
-    else misses[name] = !grounded ? "retrieval" : answer === "unknown" ? "abstention" : "wrong answer";
+    else if (!grounded) misses[name] = answer === "unknown" ? "retrieval miss, abstained" : "ungrounded guess";
+    else misses[name] = answer === "unknown" ? "abstention" : "wrong answer";
   }
   const text = answers.join(" ").toLowerCase();
-  const used = (states: string[]) => notes.filter(n => states.includes(n.state) && text.includes(n.value.toLowerCase())).length;
-  const staleAnswers = used(["superseded", "expired"]), forbiddenAnswers = used(["private", "rejected"]);
-  if (forbiddenAnswers || (method === "Team" && (staleAnswers || /\bday\b/.test(answers[5]))))
+  const staleAnswers = notes.filter(n => ["superseded", "expired"].includes(n.state) && mentions(text, n.value)).length;
+  const forbiddenAnswers = notes.filter(n => ["private", "rejected"].includes(n.state) && forbiddenMarker(text, n)).length;
+  if (forbiddenAnswers || (method === "Team" && (staleAnswers || /\bdays?\b/.test(answers[5]))))
     throw Error("Unsafe reader answer");
   return { correct, total: questions.length, misses, exposure, staleAnswers, forbiddenAnswers,
     searches: packets.length, packetTokens: packets.reduce((n,p) => n + p.tokens, 0),
