@@ -1,6 +1,6 @@
 # Memlet Team · M4 audit
 
-**Decision — proceed to M5 design.** The installed package supports a reviewed handoff between independent clients on Node SQLite. Before splitting lifecycle work across contributors, agree on how events identify a source, how they are authorized and ordered, and how deletions survive restore. The pilot still needs evidence from real agents.
+**Decision — hold M5 implementation for [the M4.5 checkpoint](M4.5.md).** The installed package supports a reviewed handoff between independent clients on Node SQLite. Before splitting lifecycle work across contributors, resolve the audit findings and agree on how events identify a source, how they are authorized and ordered, and how deletions survive restore. The pilot still needs evidence from real agents.
 
 Audited [ed2f375](https://github.com/bergaaberg/memlet/commit/ed2f3752b0663aa7a03890b3adf7a47f5e635e25) after PRs #25, #33, #34, #35 and #36 merged. Node 26.5.1 on macOS. [Epic #3](https://github.com/bergaaberg/memlet/issues/3) has 14 of 21 delivery stories closed. Investigations #26–32 are separate.
 
