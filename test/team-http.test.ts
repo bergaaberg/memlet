@@ -526,6 +526,45 @@ test("teamHttpClient rejects malformed or mismatched HTTP 200 responses without 
   }
 });
 
+test("HTTP client matches direct service scope precedence with and without denied scopes", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  migrateTeam(db);
+  t.after(() => db.close());
+
+  const adminPolicy: Policy = { allows: () => true, evidence: () => true };
+  const admin = team(db, { actor: "admin", client: "seed" }, adminPolicy);
+  const pins: { scope: string; topic: string }[] = [{ scope: "team", topic: key.topic }];
+  const privDraft = admin.propose({ ...draft, scope: "private/author", request: "p1", summary: "Private", source: { scope: "private/author", ref: "n/1" } });
+  admin.review({ scope: "private/author", id: privDraft.id, base: 0, action: "approve", reason: "ok" });
+  const teamDraft = admin.propose({ ...draft, scope: "team", request: "t1", summary: "Team one day.", source: { scope: "team", ref: "pr/1" } });
+  const teamHit = admin.review({ scope: "team", id: teamDraft.id, base: 0, action: "approve", reason: "ok" });
+  const projDraft = admin.propose({ ...draft, scope: key.scope, request: "f1", summary: "Project one hour.", source: { scope: key.scope, ref: "pr/2" } });
+  const projHit = admin.review({ scope: key.scope, id: projDraft.id, base: 0, action: "approve", reason: "ok" });
+
+  const readerPolicy: Policy = {
+    allows: (_, scope, right) => right === "read" && (scope === "team" || scope === key.scope),
+    evidence: () => true,
+  };
+  const direct = team(db, { actor: "reader", client: "direct" }, readerPolicy, pins);
+  const http = teamHttpClient({
+    baseUrl: "http://127.0.0.1",
+    fetch: (input, init) =>
+      teamHttpHandler(() => team(db, { actor: "reader", client: "http" }, readerPolicy, pins))(new Request(input, init)),
+  });
+
+  for (const input of [
+    { scopes: [key.scope, "team"], query: key.topic, limit: 2 },
+    { scopes: [key.scope, "team"], query: key.topic, limit: 1 },
+    { scopes: ["team", key.scope], query: key.topic, limit: 2 },
+    { scopes: ["team", key.scope], query: key.topic, limit: 1 },
+    { scopes: ["private/author", key.scope, "team", key.scope], query: key.topic, limit: 2 },
+  ]) {
+    assert.deepEqual(await http.search(input), JSON.parse(JSON.stringify(direct.search(input))));
+  }
+  assert.equal((await http.search({ scopes: [key.scope, "team"], query: key.topic, limit: 1 })).results[0]!.id, projHit.id);
+  assert.equal((await http.search({ scopes: ["team", key.scope], query: key.topic, limit: 1 })).orientation[0]!.id, teamHit.id);
+});
+
 test("teamHttpClient classifies transient transport resets without leaking raw errors, preserves AbortError and unknown errors", async () => {
   const token = "secret-http-token-xyz";
   const secretDetail = "secret-reset-detail";
