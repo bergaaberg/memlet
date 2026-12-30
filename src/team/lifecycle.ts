@@ -723,6 +723,7 @@ export function applyTrackerEvent(
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(workspace, scope, eventId, payloadHash, eventType, principal.actor, observedAt, appliedAt);
 
+    outcomes.sort((a, b) => (a.generationId < b.generationId ? -1 : a.generationId > b.generationId ? 1 : 0));
     const insertOutcome = db.prepare(
       `INSERT INTO team_lifecycle_outcomes
       (workspace, scope, event_id, generation_id, revision, outcome, new_availability, fresh_evidence_alias)
@@ -1129,6 +1130,7 @@ export function applyFileEvent(
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(workspace, scope, eventId, payloadHash, eventType, principal.actor, observedAt, appliedAt);
 
+    outcomes.sort((a, b) => (a.generationId < b.generationId ? -1 : a.generationId > b.generationId ? 1 : 0));
     const insertOutcome = db.prepare(
       `INSERT INTO team_lifecycle_outcomes
       (workspace, scope, event_id, generation_id, revision, outcome, new_availability, fresh_evidence_alias)

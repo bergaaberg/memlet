@@ -355,6 +355,7 @@ export function applyTrackerEvent(db, identity, policy, event, options = {}) {
         db.prepare(`INSERT INTO team_lifecycle_events
       (workspace, scope, event_id, payload_hash, event_type, actor, observed_at, applied_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(workspace, scope, eventId, payloadHash, eventType, principal.actor, observedAt, appliedAt);
+        outcomes.sort((a, b) => (a.generationId < b.generationId ? -1 : a.generationId > b.generationId ? 1 : 0));
         const insertOutcome = db.prepare(`INSERT INTO team_lifecycle_outcomes
       (workspace, scope, event_id, generation_id, revision, outcome, new_availability, fresh_evidence_alias)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
@@ -620,6 +621,7 @@ export function applyFileEvent(db, identity, policy, event, options = {}) {
         db.prepare(`INSERT INTO team_lifecycle_events
       (workspace, scope, event_id, payload_hash, event_type, actor, observed_at, applied_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(workspace, scope, eventId, payloadHash, eventType, principal.actor, observedAt, appliedAt);
+        outcomes.sort((a, b) => (a.generationId < b.generationId ? -1 : a.generationId > b.generationId ? 1 : 0));
         const insertOutcome = db.prepare(`INSERT INTO team_lifecycle_outcomes
       (workspace, scope, event_id, generation_id, revision, outcome, new_availability, fresh_evidence_alias)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
