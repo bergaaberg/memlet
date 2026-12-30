@@ -236,23 +236,29 @@ try {
   assert.equal((await reader.get(key)).id, current);
   await reviewer.review({ scope, id: replay.proposal.id, base: 2, action: "reject", reason: "Speculative" });
   assert.equal((await reader.get(key)).id, current);
-  const pinCounts = [];
   for (let i = 0; i < 14; i++) {
     const pin = { scope, topic: "orientation/" + i };
     await write(pin, 0, "Policy " + i + ". " + "Use the project checklist before shipping. ".repeat(i < 12 ? 6 : 3));
     pins.push(pin);
-    const crowded = await reader.search({ scopes, query: topic });
-    check(crowded);
-    pinCounts.push(crowded.results.length);
+    // Project-first: winning project hit is preserved even at 13 and 14 pins.
+    const crowdedProj = await reader.search({ scopes: [scope, "team"], query: topic });
+    check(crowdedProj);
+    const projIds = [...crowdedProj.orientation, ...crowdedProj.results].map((h) => h.id);
+    assert.equal(new Set(projIds).size, projIds.length);
+    assert.equal(crowdedProj.results[0]?.id, current, `project winner missing at ${i + 1} pins`);
+    // Team-first: winning team hit is preserved even at 13 and 14 pins.
+    const crowdedTeam = await reader.search({ scopes: ["team", scope], query: topic });
+    check(crowdedTeam);
+    assert.equal(crowdedTeam.results[0]?.id, org, `team winner missing at ${i + 1} pins`);
   }
-  const crowded = await reader.search({ scopes, query: topic });
-  check(crowded);
-  console.log("Pinned context under the default budget:", {
-    tokens: crowded.tokens,
-    pins: crowded.orientation.length,
-    exactHits: crowded.results.length,
-    exactHitsByPinCount: pinCounts,
-  });
+  // When the winning exact hit is itself pinned after 14 heavy pins, it appears once in orientation.
+  pins.push(key);
+  const pinnedWinner = await reader.search({ scopes: [scope, "team"], query: topic });
+  check(pinnedWinner);
+  const pinnedIds = [...pinnedWinner.orientation, ...pinnedWinner.results].map((h) => h.id);
+  assert.equal(new Set(pinnedIds).size, pinnedIds.length);
+  assert.ok(pinnedWinner.orientation.some((h) => h.id === current));
+  assert.ok(!pinnedWinner.results.some((h) => h.id === current));
   revoked = true;
   assert.deepEqual(await reader.search({ scopes, query: topic }), {
     orientation: [],
