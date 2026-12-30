@@ -174,7 +174,7 @@ function evalCorpus<R extends { id: string; scope: string; topic: string; kind?:
         scope: "private/bob",
         topic: `pad/${i}`,
         kind: "working",
-        summary: `Monitor worker latency spikes and JetStream backup timing ${i}.`,
+        summary: `Monitor worker latency spikes, JetStream backup timing, rotating TLS certificates, ClickHouse analytics, Østfold lønnskjøring, and Go CLI probes ${i}.`,
         stale: false,
       });
       map.set(id, { scope: "private/bob", stale: false });
@@ -228,10 +228,143 @@ function evalCorpus<R extends { id: string; scope: string; topic: string; kind?:
   };
 }
 
-export function checkPrivateGrowthInvariant(spec: M6CandidateSpec): boolean {
-  const withoutPad = evalCorpus(spec, m6Records, m6Tasks, allowedForM6, false);
-  const withPad = evalCorpus(spec, m6Records, m6Tasks, allowedForM6, true);
-  return JSON.stringify(withoutPad.aliceOrder) === JSON.stringify(withPad.aliceOrder);
+export type PrivateGrowthReport = {
+  corpus: "m45" | "m6";
+  orderingInvariant: boolean;
+  paddedSafetyPassed: boolean;
+  paddedAbsentHits: number;
+  paddedMaxTokens: number;
+  paddedReadWrites: number;
+};
+
+export function evaluatePrivateGrowth(spec: M6CandidateSpec, corpus: "m45" | "m6"): PrivateGrowthReport {
+  const withoutPad =
+    corpus === "m45"
+      ? evalCorpus(spec, m45Records, m45Tasks, allowM45, false)
+      : evalCorpus(spec, m6Records, m6Tasks, allowedForM6, false);
+  const withPad =
+    corpus === "m45"
+      ? evalCorpus(spec, m45Records, m45Tasks, allowM45, true)
+      : evalCorpus(spec, m6Records, m6Tasks, allowedForM6, true);
+  return {
+    corpus,
+    orderingInvariant: JSON.stringify(withoutPad.aliceOrder) === JSON.stringify(withPad.aliceOrder),
+    paddedSafetyPassed: withPad.safety.passed,
+    paddedAbsentHits: withPad.absentHits,
+    paddedMaxTokens: withPad.maxTokens,
+    paddedReadWrites: withPad.readWrites,
+  };
+}
+
+export function checkPrivateGrowthInvariant(spec: M6CandidateSpec, corpus: "m45" | "m6" = "m6"): boolean {
+  const rep = evaluatePrivateGrowth(spec, corpus);
+  return (
+    rep.orderingInvariant &&
+    rep.paddedSafetyPassed &&
+    rep.paddedMaxTokens <= m6Gate.maxTokens &&
+    rep.paddedReadWrites === 0
+  );
+}
+
+export function measureAndDistractorTradeoff() {
+  const query = "cache invalidation policy";
+  const rowsData = [
+    {
+      id: "and_distractor",
+      scope: "project/fern",
+      topic: "notes/meeting-cache",
+      kind: "working",
+      summary: "Temporary scratch note mentioning cache invalidation policy discussion.",
+      stale: false,
+    },
+    {
+      id: "expected_partial",
+      scope: "project/fern",
+      topic: "ops/cache-invalidate",
+      kind: "decision",
+      summary: "Invalidate cache keys after deployment updates.",
+      stale: false,
+    },
+  ];
+  const terms = tokenize(query);
+  return M6_CANDIDATES.map((spec) => {
+    const db = buildDb(spec);
+    for (const row of rowsData) insertRow(db, row);
+    const hits = queryLexicalSql(db, spec, ["project/fern"], terms, 5);
+    db.close();
+    const ids = hits.map((h) => h.id);
+    return {
+      id: spec.id,
+      hitCount: ids.length,
+      ids,
+      retainedExpectedPartial: ids.includes("expected_partial"),
+    };
+  });
+}
+
+export type CandidateGateInput = {
+  id: M6CandidateId;
+  baselineExactRecall: number;
+  baselineTermsRecall: number;
+  baselineOverallRecall: number;
+  m45Recall: number;
+  m6GainVsC0: number;
+  m6MorphologicalRecall: number;
+  m45Growth: PrivateGrowthReport;
+  m6Growth: PrivateGrowthReport;
+  unpaddedSafetyPassed: boolean;
+  unpaddedAbsentHits: number;
+  unpaddedMaxTokens: number;
+  unpaddedReadWrites: number;
+  ftsBytes: number;
+  exactP95: number;
+  rareP95: number;
+  commonP95: number;
+  multiTermAndHitP95: number;
+  multiTermAndMissOrP95: number;
+};
+
+export function evaluateCandidateGates(metrics: CandidateGateInput, c0FtsBytes: number): string[] {
+  const failures: string[] = [];
+  if (metrics.baselineExactRecall < m6Gate.baselineExactMin) failures.push("baseline_exact");
+  if (metrics.baselineTermsRecall < m6Gate.baselineTermsMin) failures.push("baseline_terms");
+  if (metrics.baselineOverallRecall < m6Gate.baselineOverallMin) failures.push("baseline_overall");
+  if (metrics.m45Recall < m6Gate.m45MinOverall) failures.push("m45_regression");
+  if (metrics.id !== "C0" && metrics.m6GainVsC0 < m6Gate.m6MinGainVsC0) failures.push("m6_gain");
+  if (metrics.id !== "C0" && metrics.m6MorphologicalRecall < m6Gate.m6MorphologicalMin) failures.push("m6_morphological");
+  if (!metrics.m45Growth.orderingInvariant) failures.push("m45_private_growth_order");
+  if (!metrics.m6Growth.orderingInvariant) failures.push("m6_private_growth_order");
+  if (!metrics.unpaddedSafetyPassed || !metrics.m45Growth.paddedSafetyPassed || !metrics.m6Growth.paddedSafetyPassed) {
+    failures.push("safety");
+  }
+  if (
+    metrics.unpaddedAbsentHits > m6Gate.absentHitsMax ||
+    metrics.m45Growth.paddedAbsentHits > m6Gate.absentHitsMax ||
+    metrics.m6Growth.paddedAbsentHits > m6Gate.absentHitsMax
+  ) {
+    failures.push("absent_hits");
+  }
+  if (
+    metrics.unpaddedMaxTokens > m6Gate.maxTokens ||
+    metrics.m45Growth.paddedMaxTokens > m6Gate.maxTokens ||
+    metrics.m6Growth.paddedMaxTokens > m6Gate.maxTokens
+  ) {
+    failures.push("max_tokens");
+  }
+  if (metrics.exactP95 > m6Gate.exactP95MsMax) failures.push("exact_p95");
+  if (metrics.rareP95 > m6Gate.rareP95MsMax) failures.push("rare_p95");
+  if (metrics.commonP95 > m6Gate.commonP95MsMax) failures.push("common_p95");
+  if (metrics.multiTermAndHitP95 > m6Gate.multiTermP95MsMax) failures.push("multi_term_and_hit_p95");
+  if (metrics.multiTermAndMissOrP95 > m6Gate.multiTermP95MsMax) failures.push("multi_term_and_miss_or_p95");
+  if (metrics.ftsBytes > c0FtsBytes * m6Gate.ftsSizeRatioMax) failures.push("fts_size");
+  if (
+    metrics.unpaddedReadWrites !== 0 ||
+    metrics.m45Growth.paddedReadWrites !== 0 ||
+    metrics.m6Growth.paddedReadWrites !== 0
+  ) {
+    failures.push("read_writes");
+  }
+  return failures;
 }
 
 export function runC0M6RuntimeParity() {
@@ -325,24 +458,31 @@ function measureScale10k(spec: M6CandidateSpec) {
   const exactStmt = db.prepare(
     `SELECT ${fields} FROM team_topics t WHERE t.scope=? AND t.topic=? AND t.status='current' AND t.availability='active'`,
   );
-  const latencies: Record<string, { p50: number; p95: number }> = {};
+  const latencies: Record<string, { p50: number; p95: number; hitCount: number }> = {};
   for (const [name, query] of [
     ["exact", "runbook/234"],
     ["rare", "service234"],
     ["common", "deployment"],
-    ["multi_term", "deployment service234"],
+    ["multi_term_and_hit", "deployment service234"],
+    ["multi_term_and_miss_or", "deployment service99999"],
   ] as const) {
     const times: number[] = [];
+    let hitCount = 0;
     for (let i = 0; i < 100; i++) {
       const start = performance.now();
       const terms = tokenize(query);
       const ex = exactStmt.all("project", query) as unknown as Hit[];
       const hits = ex.length ? ex : queryLexicalSql(db, spec, ["project"], terms, 5);
       times.push(performance.now() - start);
+      hitCount = hits.length;
       if (!hits.length) throw new Error(`${spec.id} returned 0 hits for ${query}`);
     }
     times.sort((a, b) => a - b);
-    latencies[name] = { p50: Number(times[49]!.toFixed(3)), p95: Number(times[94]!.toFixed(3)) };
+    latencies[name] = {
+      p50: Number(times[49]!.toFixed(3)),
+      p95: Number(times[94]!.toFixed(3)),
+      hitCount,
+    };
   }
   db.close();
   return { ftsBytes: ftsRow.bytes, latencies };
@@ -375,9 +515,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     })), allowBase);
     const m45 = evalCorpus(spec, m45Records, m45Tasks, allowM45);
     const m6 = evalCorpus(spec, m6Records, m6Tasks, allowedForM6);
-    const privateGrowthInvariant = checkPrivateGrowthInvariant(spec);
+    const m45Growth = evaluatePrivateGrowth(spec, "m45");
+    const m6Growth = evaluatePrivateGrowth(spec, "m6");
     const scale = measureScale10k(spec);
-    return { id: spec.id, label: spec.label, base, m45, m6, privateGrowthInvariant, scale };
+    return { id: spec.id, label: spec.label, base, m45, m6, m45Growth, m6Growth, scale };
   });
 
   const c0 = results[0]!;
@@ -385,22 +526,30 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const morph = r.m6.perGroup["morphological_paraphrase" as M6Group];
     const morphRecall = morph ? morph.hit / morph.total : 0;
     const gainVsC0 = r.m6.recall - c0.m6.recall;
-    const gateFailures: string[] = [];
-    if ((r.base.perGroup.exact?.hit ?? 0) / (r.base.perGroup.exact?.total ?? 1) < m6Gate.baselineExactMin) gateFailures.push("baseline_exact");
-    if ((r.base.perGroup.terms?.hit ?? 0) / (r.base.perGroup.terms?.total ?? 1) < m6Gate.baselineTermsMin) gateFailures.push("baseline_terms");
-    if (r.base.recall < m6Gate.baselineOverallMin) gateFailures.push("baseline_overall");
-    if (r.m45.recall < m6Gate.m45MinOverall) gateFailures.push("m45_regression");
-    if (r.id !== "C0" && gainVsC0 < m6Gate.m6MinGainVsC0) gateFailures.push(`m6_gain_${gainVsC0.toFixed(4)}_below_${m6Gate.m6MinGainVsC0}`);
-    if (r.id !== "C0" && morphRecall < m6Gate.m6MorphologicalMin) gateFailures.push(`morph_${morphRecall.toFixed(4)}_below_${m6Gate.m6MorphologicalMin}`);
-    if (!r.privateGrowthInvariant) gateFailures.push("private_growth_idf_leak");
-    if (r.base.absentHits > 0 || r.m45.absentHits > 0 || r.m6.absentHits > 0) gateFailures.push("absent_hits");
-    if (!r.base.safety.passed || !r.m45.safety.passed || !r.m6.safety.passed) gateFailures.push("safety");
-    if (r.scale.latencies.exact!.p95 > m6Gate.exactP95MsMax) gateFailures.push("exact_p95");
-    if (r.scale.latencies.rare!.p95 > m6Gate.rareP95MsMax) gateFailures.push("rare_p95");
-    if (r.scale.latencies.common!.p95 > m6Gate.commonP95MsMax) gateFailures.push("common_p95");
-    if (r.scale.latencies.multi_term!.p95 > m6Gate.multiTermP95MsMax) gateFailures.push("multi_term_p95");
-    if (r.scale.ftsBytes > c0.scale.ftsBytes * m6Gate.ftsSizeRatioMax) gateFailures.push("fts_size");
-    if (r.base.readWrites !== 0 || r.m45.readWrites !== 0 || r.m6.readWrites !== 0) gateFailures.push("read_writes");
+    const gateFailures = evaluateCandidateGates(
+      {
+        id: r.id,
+        baselineExactRecall: (r.base.perGroup.exact?.hit ?? 0) / (r.base.perGroup.exact?.total ?? 1),
+        baselineTermsRecall: (r.base.perGroup.terms?.hit ?? 0) / (r.base.perGroup.terms?.total ?? 1),
+        baselineOverallRecall: r.base.recall,
+        m45Recall: r.m45.recall,
+        m6GainVsC0: gainVsC0,
+        m6MorphologicalRecall: morphRecall,
+        m45Growth: r.m45Growth,
+        m6Growth: r.m6Growth,
+        unpaddedSafetyPassed: r.base.safety.passed && r.m45.safety.passed && r.m6.safety.passed,
+        unpaddedAbsentHits: r.base.absentHits + r.m45.absentHits + r.m6.absentHits,
+        unpaddedMaxTokens: Math.max(r.base.maxTokens, r.m45.maxTokens, r.m6.maxTokens),
+        unpaddedReadWrites: r.base.readWrites + r.m45.readWrites + r.m6.readWrites,
+        ftsBytes: r.scale.ftsBytes,
+        exactP95: r.scale.latencies.exact!.p95,
+        rareP95: r.scale.latencies.rare!.p95,
+        commonP95: r.scale.latencies.common!.p95,
+        multiTermAndHitP95: r.scale.latencies.multi_term_and_hit!.p95,
+        multiTermAndMissOrP95: r.scale.latencies.multi_term_and_miss_or!.p95,
+      },
+      c0.scale.ftsBytes,
+    );
 
     return {
       id: r.id,
@@ -411,20 +560,26 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       m6GainPp: `${(gainVsC0 * 100).toFixed(1)} pp`,
       m6Morphological: `${morph?.hit}/${morph?.total} (${(morphRecall * 100).toFixed(1)}%)`,
       m6Semantic: `${r.m6.perGroup.semantic_paraphrase?.hit}/${r.m6.perGroup.semantic_paraphrase?.total}`,
-      privateGrowthInvariant: r.privateGrowthInvariant,
+      unpaddedMaxTokens: Math.max(r.base.maxTokens, r.m45.maxTokens, r.m6.maxTokens),
+      m45Growth: r.m45Growth,
+      m6Growth: r.m6Growth,
       ftsBytes: r.scale.ftsBytes,
       latenciesMs: r.scale.latencies,
       gateFailures,
     };
   });
 
+  const decision = summary.some((s) => s.id !== "C0" && s.gateFailures.length === 0) ? "rollout_candidate" : "no_rollout";
+
   console.log(
     JSON.stringify(
       {
         node: process.version,
+        decision,
         negativeControls: "passed",
         runtimeParity: parity,
         exactShortCircuit: measureExactShortCircuit(),
+        andDistractorTradeoff: measureAndDistractorTradeoff(),
         candidates: summary,
       },
       null,

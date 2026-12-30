@@ -152,7 +152,9 @@ export const m6Tasks: M6Task[] = [
   { id: "m6ab-punct", actor: "alice", scopes: ["project/fern", "team"], query: "###$$$###", group: "absent", expected: "" },
 ];
 
-// Predeclared attainable gates committed before running candidate comparisons (#29).
+// Baseline/M4.5/safety/budget thresholds inherit from frozen eval/team/corpus.ts and
+// eval/team/RETRIEVAL.md (bc9f667). M6-specific recall/latency targets below were defined
+// on this branch (#29) and kept unretuned after running the comparison.
 export const m6Gate = {
   baselineExactMin: 1, // 20/20
   baselineTermsMin: 1, // 20/20
