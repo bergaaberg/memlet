@@ -526,6 +526,102 @@ test("teamHttpClient rejects malformed or mismatched HTTP 200 responses without 
   }
 });
 
+test("teamHttpClient classifies transient transport resets without leaking raw errors, preserves AbortError and unknown errors", async () => {
+  const token = "secret-http-token-xyz";
+  const secretDetail = "secret-reset-detail";
+
+  for (const code of ["ECONNRESET", "ETIMEDOUT", "EPIPE", "UND_ERR_SOCKET"]) {
+    const client = teamHttpClient({
+      baseUrl: "http://127.0.0.1",
+      headers: { authorization: `Bearer ${token}` },
+      fetch: async () => {
+        throw new TypeError(`fetch failed ${secretDetail}`, {
+          cause: Object.assign(new Error(`socket ${code} ${secretDetail}`), { code }),
+        });
+      },
+    });
+    await assert.rejects(
+      () => client.propose(draft),
+      (err: unknown) => {
+        assert.ok(err instanceof TeamHttpError);
+        assert.equal(err.status, 0);
+        assert.equal(err.code, "transport_error");
+        assert.equal(err.retryable, true);
+        assert.ok(!err.message.includes(secretDetail));
+        assert.ok(!err.message.includes(token));
+        return true;
+      },
+    );
+  }
+
+  // AbortError propagates directly.
+  const abortErr = new DOMException("aborted", "AbortError");
+  const abortClient = teamHttpClient({
+    baseUrl: "http://127.0.0.1",
+    fetch: async () => {
+      throw abortErr;
+    },
+  });
+  await assert.rejects(() => abortClient.propose(draft), (err: unknown) => err === abortErr);
+
+  // AbortError while reading a non-2xx response stream propagates directly (429 and 500).
+  for (const status of [429, 500]) {
+    const streamAbort = new DOMException(`aborted ${status}`, "AbortError");
+    const streamAbortClient = teamHttpClient({
+      baseUrl: "http://127.0.0.1",
+      fetch: async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(streamAbort);
+            },
+          }),
+          { status, headers: { "content-type": "application/json" } },
+        ),
+    });
+    await assert.rejects(() => streamAbortClient.propose(draft), (err: unknown) => err === streamAbort);
+  }
+
+  // Malformed non-JSON error body keeps HTTP status fallback.
+  const badJsonErrClient = teamHttpClient({
+    baseUrl: "http://127.0.0.1",
+    fetch: async () => new Response("not-json", { status: 500, headers: { "content-type": "text/plain" } }),
+  });
+  await assert.rejects(
+    () => badJsonErrClient.propose(draft),
+    (err: unknown) =>
+      err instanceof TeamHttpError && err.status === 500 && err.code === "internal" && err.retryable === true,
+  );
+
+  // Unknown TypeError without transient code is not misclassified as retryable.
+  const unknownErr = new TypeError("invalid header value");
+  const unknownClient = teamHttpClient({
+    baseUrl: "http://127.0.0.1",
+    fetch: async () => {
+      throw unknownErr;
+    },
+  });
+  await assert.rejects(() => unknownClient.propose(draft), (err: unknown) => err === unknownErr);
+
+  // 401 is non-retryable; 503 is retryable.
+  const unauthClient = teamHttpClient({
+    baseUrl: "http://127.0.0.1",
+    fetch: async () => new Response(JSON.stringify({ code: "unauthorized" }), { status: 401 }),
+  });
+  await assert.rejects(
+    () => unauthClient.propose(draft),
+    (err: unknown) => err instanceof TeamHttpError && err.status === 401 && err.retryable === false,
+  );
+  const busyClient = teamHttpClient({
+    baseUrl: "http://127.0.0.1",
+    fetch: async () => new Response(JSON.stringify({ code: "internal" }), { status: 503 }),
+  });
+  await assert.rejects(
+    () => busyClient.propose(draft),
+    (err: unknown) => err instanceof TeamHttpError && err.status === 503 && err.retryable === true,
+  );
+});
+
 test("src/team/http.ts avoids node:* and cloudflare:* imports", () => {
   const source = readFileSync(new URL("../src/team/http.ts", import.meta.url), "utf8");
   assert.doesNotMatch(source, /from\s+["'](?:node|cloudflare):/);
