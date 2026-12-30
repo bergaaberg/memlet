@@ -77,14 +77,28 @@ export function team(db, identity, policy, pins = []) {
                 prior.restoredFrom === restoredFrom);
             return view(prior);
         }
-        match((current(input)?.revision ?? 0) === base);
+        const cur = current(input);
+        match((cur?.revision ?? 0) === base);
         const [queue] = rows(db, "SELECT count(*) AS n FROM team_topics WHERE scope=? AND author=? AND status='pending'", scope, actor);
         if (queue.n >= 100)
             throw new TeamError("full");
+        // Capture trusted server-side evidence watermark at submission time; never trust caller-supplied sequence claims.
+        let observedSourceSeq = 0;
+        if (kind === "working" || kind === "procedure") {
+            const [wm] = rows(db, `SELECT MAX(last_source_seq) AS maxSeq FROM team_evidence_watermarks
+        WHERE scope=? AND alias=? AND affected_kind=? AND retired=0
+          AND last_event_type NOT IN ('pr_merged', 'issue_closed')`, scope, ref, kind);
+            observedSourceSeq = wm?.maxSeq ?? 0;
+        }
         const id = crypto.randomUUID();
+        const existingIncarnation = cur
+            ? undefined
+            : rows(db, "SELECT generation_id FROM team_topics WHERE scope=? AND topic=? ORDER BY seq DESC LIMIT 1", scope, topic)[0];
+        const generationId = cur?.generation_id ?? existingIncarnation?.generation_id ?? crypto.randomUUID();
+        const baseAvailability = cur ? cur.availability : "active";
         db.prepare(`INSERT INTO team_topics
-      (id,scope,topic,kind,summary,sourceScope,ref,author,client,request,created,base,restoredFrom,status)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')`).run(id, scope, topic, kind, summary, scope, ref, actor, client, request, Date.now(), base, restoredFrom);
+      (id,generation_id,scope,topic,kind,summary,sourceScope,ref,author,client,request,created,base,restoredFrom,observed_source_seq,base_availability,status)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')`).run(id, generationId, scope, topic, kind, summary, scope, ref, actor, client, request, Date.now(), base, restoredFrom, observedSourceSeq, baseAvailability);
         return view(byId(scope, id));
     }
     return {
@@ -119,13 +133,59 @@ export function team(db, identity, policy, pins = []) {
                 match(row.reviewer === actor && row.reason === reason && (row.status !== "rejected") === accept);
                 return view(row);
             }
+            const now = Date.now();
             if (accept) {
                 if (!visible(row.sourceScope, row.ref))
                     throw new TeamError("missing");
-                match((current(row)?.revision ?? 0) === row.base);
+                const cur = current(row);
+                match((cur?.revision ?? 0) === row.base);
+                // Block stale proposals whose current revision changed availability since submission.
+                if (cur && cur.availability !== row.base_availability)
+                    throw new TeamError("conflict");
+                // Block approving directly on top of a lifecycle-withheld revision (requires explicit fresh verification).
+                if (cur && (cur.availability === "invalidated" || cur.availability === "needs_review")) {
+                    const withheld = rows(db, `SELECT 1 AS hit FROM team_lifecycle_outcomes
+              WHERE scope=? AND generation_id=? AND revision=?
+                AND new_availability IN ('invalidated', 'needs_review')
+              LIMIT 1`, scope, cur.generation_id, cur.revision)[0];
+                    if (withheld)
+                        throw new TeamError("conflict");
+                }
+                // Kind- and ordering-scoped evidence watermark check with sticky retirement (covers base=0 and base>0).
+                if (row.kind === "working" || row.kind === "procedure") {
+                    const wms = rows(db, "SELECT retired, last_event_type, last_source_seq FROM team_evidence_watermarks WHERE scope=? AND alias=? AND affected_kind=?", scope, row.ref, row.kind);
+                    for (const wm of wms) {
+                        if (wm.retired === 1 ||
+                            (row.kind === "working" &&
+                                (wm.last_event_type === "pr_merged" || wm.last_event_type === "issue_closed")) ||
+                            wm.last_source_seq > row.observed_source_seq) {
+                            throw new TeamError("conflict");
+                        }
+                    }
+                }
                 db.prepare("UPDATE team_topics SET status='superseded' WHERE scope=? AND topic=? AND status='current'").run(scope, row.topic);
             }
-            db.prepare("UPDATE team_topics SET status=?, revision=?, reviewer=?, reason=?, reviewed=? WHERE scope=? AND id=?").run(accept ? "current" : "rejected", accept ? row.base + 1 : null, actor, reason, Date.now(), scope, id);
+            db.prepare("UPDATE team_topics SET status=?, revision=?, reviewer=?, reason=?, reviewed=? WHERE scope=? AND id=?").run(accept ? "current" : "rejected", accept ? row.base + 1 : null, actor, reason, now, scope, id);
+            if (accept) {
+                // Atomically upsert generation watermark bindings for every known workspace so initial approval records the trusted observation sequence and replaces any prior revision binding.
+                const workspaces = rows(db, `SELECT workspace FROM team_evidence_registry WHERE scope=? AND alias=?
+            UNION
+            SELECT workspace FROM team_evidence_watermarks WHERE scope=? AND alias=?
+            UNION
+            SELECT workspace FROM team_topic_watermarks WHERE scope=? AND generation_id=?`, scope, row.ref, scope, row.ref, scope, row.generation_id);
+                const upsertWm = db.prepare(`INSERT INTO team_topic_watermarks
+            (workspace, scope, generation_id, effective_evidence_alias, effective_evidence_revision, last_source_seq, last_verified_rev, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
+            ON CONFLICT(workspace, scope, generation_id) DO UPDATE SET
+              effective_evidence_alias=excluded.effective_evidence_alias,
+              effective_evidence_revision=excluded.effective_evidence_revision,
+              last_source_seq=excluded.last_source_seq,
+              last_verified_rev=NULL,
+              updated_at=excluded.updated_at`);
+                for (const { workspace } of workspaces) {
+                    upsertWm.run(workspace, scope, row.generation_id, row.ref, row.base + 1, row.observed_source_seq, now);
+                }
+            }
             return view(byId(scope, id));
         }),
         get(input) {

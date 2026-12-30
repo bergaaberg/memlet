@@ -57,6 +57,84 @@ export function checkBackend(db) {
         !rows(db, "SELECT 1 FROM pragma_module_list WHERE name='fts5'").length)
         throw new TeamError("unsupported");
 }
+const m5Tables = `
+CREATE TABLE IF NOT EXISTS team_evidence_registry (
+  workspace TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  alias TEXT NOT NULL,
+  source_type TEXT NOT NULL CHECK(source_type IN ('issue', 'pr', 'file')),
+  repo_id TEXT NOT NULL,
+  source_id TEXT,
+  path TEXT,
+  source_rev TEXT,
+  prior_alias TEXT,
+  created INTEGER NOT NULL,
+  PRIMARY KEY (workspace, scope, alias),
+  FOREIGN KEY (workspace, scope, prior_alias) REFERENCES team_evidence_registry(workspace, scope, alias),
+  CHECK(
+    (source_type IN ('issue', 'pr') AND source_id IS NOT NULL AND path IS NULL) OR
+    (source_type = 'file' AND source_id IS NULL AND path IS NOT NULL AND source_rev IS NOT NULL)
+  )
+);
+CREATE INDEX IF NOT EXISTS team_evidence_source ON team_evidence_registry(workspace, source_type, repo_id, source_id);
+CREATE INDEX IF NOT EXISTS team_evidence_path ON team_evidence_registry(workspace, source_type, repo_id, path);
+
+CREATE TABLE IF NOT EXISTS team_lifecycle_events (
+  workspace TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  observed_at INTEGER NOT NULL,
+  applied_at INTEGER NOT NULL,
+  PRIMARY KEY (workspace, scope, event_id)
+);
+
+CREATE TABLE IF NOT EXISTS team_lifecycle_outcomes (
+  workspace TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  generation_id TEXT NOT NULL,
+  revision INTEGER,
+  outcome TEXT NOT NULL CHECK(outcome IN ('applied', 'stale', 'needs_review', 'noop')),
+  new_availability TEXT,
+  fresh_evidence_alias TEXT,
+  PRIMARY KEY (workspace, scope, event_id, generation_id),
+  FOREIGN KEY (workspace, scope, event_id) REFERENCES team_lifecycle_events(workspace, scope, event_id)
+);
+CREATE INDEX IF NOT EXISTS team_lifecycle_outcomes_gen ON team_lifecycle_outcomes(workspace, generation_id);
+
+CREATE TABLE IF NOT EXISTS team_topic_watermarks (
+  workspace TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  generation_id TEXT NOT NULL,
+  effective_evidence_alias TEXT,
+  effective_evidence_revision INTEGER,
+  last_source_seq INTEGER NOT NULL DEFAULT 0,
+  last_verified_rev TEXT,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (workspace, scope, generation_id)
+);
+
+CREATE TABLE IF NOT EXISTS team_evidence_watermarks (
+  workspace TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  alias TEXT NOT NULL,
+  affected_kind TEXT NOT NULL CHECK(affected_kind IN ('working', 'procedure')),
+  last_event_type TEXT NOT NULL,
+  last_source_seq INTEGER NOT NULL DEFAULT 0,
+  retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0, 1)),
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (workspace, scope, alias, affected_kind)
+);`;
+const generationTriggers = `
+CREATE TRIGGER IF NOT EXISTS team_topics_require_gen_insert
+BEFORE INSERT ON team_topics WHEN new.generation_id IS NULL OR new.generation_id = ''
+BEGIN SELECT RAISE(ABORT, 'generation_id required'); END;
+CREATE TRIGGER IF NOT EXISTS team_topics_require_gen_update
+BEFORE UPDATE OF generation_id ON team_topics WHEN new.generation_id IS NULL OR new.generation_id = ''
+BEGIN SELECT RAISE(ABORT, 'generation_id required'); END;`;
 export function migrateTeam(db) {
     checkBackend(db);
     atomic(db, true, () => {
@@ -72,7 +150,24 @@ export function migrateTeam(db) {
         if (!columns.has("restoredFrom")) {
             db.exec("ALTER TABLE team_topics ADD COLUMN restoredFrom INTEGER DEFAULT NULL CHECK(restoredFrom > 0 AND restoredFrom < base)");
         }
+        if (!columns.has("generation_id")) {
+            db.exec("ALTER TABLE team_topics ADD COLUMN generation_id TEXT;");
+            const pairs = rows(db, "SELECT DISTINCT scope, topic FROM team_topics WHERE generation_id IS NULL");
+            const backfill = db.prepare("UPDATE team_topics SET generation_id=? WHERE scope=? AND topic=? AND generation_id IS NULL");
+            for (const pair of pairs) {
+                backfill.run(crypto.randomUUID(), pair.scope, pair.topic);
+            }
+        }
+        if (!columns.has("observed_source_seq")) {
+            db.exec("ALTER TABLE team_topics ADD COLUMN observed_source_seq INTEGER NOT NULL DEFAULT 0;");
+        }
+        if (!columns.has("base_availability")) {
+            db.exec("ALTER TABLE team_topics ADD COLUMN base_availability TEXT NOT NULL DEFAULT 'active' CHECK(base_availability IN ('active','needs_review','invalidated','archived'));");
+        }
+        db.exec("CREATE INDEX IF NOT EXISTS team_topics_generation ON team_topics(generation_id);");
         db.exec(triggers);
+        db.exec(generationTriggers);
+        db.exec(m5Tables);
     });
 }
 // Operator-only recovery, never exposed to agent clients.

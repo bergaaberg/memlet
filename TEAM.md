@@ -139,6 +139,13 @@ The opt-in `memlet/team/workflow` module (`src/team/workflow.ts`) shows how an o
 
 Run `node eval/team/workflow-example.ts` after `pnpm build` for an offline two-client walkthrough (Client A via stdio MCP with replay + transient `500` retry, reviewer via CLI rejecting a speculative idea and approving a sourced decision, Client B reading accepted knowledge and finishing with `no_change`), reporting total tokens and requests. Run `node --test test/team-workflow.test.ts` to execute the workflow test suite.
 
+## Host-only lifecycle ingestion (`memlet/team/lifecycle`)
+
+`memlet/team/lifecycle` (`src/team/lifecycle.ts`) provides host-only evidence registration and normalized tracker event handling (`issue_closed`, `pr_merged`, `reopened`) per `docs/team/ADR-evidence-identity.md` and `docs/team/ADR-lifecycle-events.md`:
+
+- `registerEvidence(db, input)` registers immutable same-workspace, same-scope aliases in `team_evidence_registry` without weakening `looksSecret()` or `label()`, enforcing credential checks, `prior_alias` integrity, and legacy anti-hijack rules.
+- `applyTrackerEvent(db, identity, policy, event, options?)` requires the explicit `automate` right on the target scope (never exposed over HTTP, CLI, or MCP). It invalidates only linked `working` state (`decision`/`fact`/`procedure` stay `active`), moves reopened working state to `needs_review`, deduplicates replays via `(workspace, scope, event_id)` + `payload_hash`, preserves persisted ordering watermarks across restarts, and emits redacted event-identity logs via `onEvent`.
+
 ## Contributor checkpoint
 
 1. Pick one unblocked story from [the epic](https://github.com/bergaaberg/memlet/issues/3). Keep transport code outside the embedded entry point. Bring changes to policy, schema, lifecycle or contract back for review.
