@@ -12,7 +12,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { migrateTeam, team, type Policy, type Principal } from "../src/team/index.ts";
 import { teamHttpHandler } from "../src/team/http.ts";
-import { CLI_EXIT_CODES } from "../src/team/cli.ts";
+import { CLI_EXIT_CODES, runTeamCli } from "../src/team/cli.ts";
 
 const cliBin = fileURLToPath(new URL("../bin/memlet-team.mjs", import.meta.url));
 
@@ -225,6 +225,65 @@ test("CLI runs full cross-process handoff, conflict, denied read, and credential
   assert.equal(revoked.stdout, "");
   assert.equal(JSON.parse(revoked.stderr).code, "unauthorized");
   assert.ok(!revoked.stderr.includes("tok-reader-secret"));
+});
+
+test("CLI binds config-file credentials to configured origin and allows same-origin or explicit replacement", async () => {
+  const primaryToken = "synthetic-primary-tok-999";
+  const stagingToken = "synthetic-staging-tok-111";
+  const config = { url: "https://primary.invalid", token: primaryToken };
+  const okPacket = JSON.stringify({ orientation: [], results: [], prompt: "", tokens: 0 });
+
+  async function invoke(argv: string[], env: Record<string, string> = {}) {
+    const requests: { url: string; auth: string | null }[] = [];
+    const out: string[] = [];
+    const err: string[] = [];
+    const exit = await runTeamCli({
+      argv,
+      env,
+      readConfig: async () => config,
+      stdout: (line) => out.push(line),
+      stderr: (line) => err.push(line),
+      fetch: async (input, init) => {
+        const headers = new Headers(init?.headers);
+        requests.push({ url: String(input), auth: headers.get("authorization") });
+        return new Response(okPacket, { status: 200, headers: { "content-type": "application/json" } });
+      },
+    });
+    return { exit, out: out.join("\n"), err: err.join("\n"), requests };
+  }
+
+  for (const [label, argv, env] of [
+    ["host override via --url", ["orient", "--scope", "team", "--url", "https://staging.invalid"], {}],
+    ["scheme override via --url", ["orient", "--scope", "team", "--url", "http://primary.invalid"], {}],
+    ["port override via --url", ["orient", "--scope", "team", "--url", "https://primary.invalid:8443"], {}],
+    ["host override via MEMLET_TEAM_URL", ["orient", "--scope", "team"], { MEMLET_TEAM_URL: "https://staging.invalid" }],
+    ["scheme override via MEMLET_TEAM_URL", ["orient", "--scope", "team"], { MEMLET_TEAM_URL: "http://primary.invalid" }],
+    ["port override via MEMLET_TEAM_URL", ["orient", "--scope", "team"], { MEMLET_TEAM_URL: "https://primary.invalid:8443" }],
+  ] as [string, string[], Record<string, string>][]) {
+    const res = await invoke(argv, env);
+    assert.equal(res.exit, CLI_EXIT_CODES.unauthorized, label);
+    assert.equal(res.requests.length, 0, `${label}: must not send request`);
+    assert.equal(res.out, "", label);
+    assert.equal(JSON.parse(res.err).code, "origin_mismatch", label);
+    assert.ok(!res.err.includes(primaryToken), `${label}: leaked primary token`);
+  }
+
+  // Cross-origin override with explicit replacement credential is allowed.
+  const replaced = await invoke(["orient", "--scope", "team"], {
+    MEMLET_TEAM_URL: "https://staging.invalid",
+    MEMLET_TEAM_TOKEN: stagingToken,
+  });
+  assert.equal(replaced.exit, CLI_EXIT_CODES.ok);
+  assert.deepEqual(replaced.requests, [
+    { url: "https://staging.invalid/v1/orient", auth: `Bearer ${stagingToken}` },
+  ]);
+
+  // Same-origin path override keeps using config-file credential.
+  const sameOrigin = await invoke(["orient", "--scope", "team", "--url", "https://primary.invalid/custom"]);
+  assert.equal(sameOrigin.exit, CLI_EXIT_CODES.ok);
+  assert.deepEqual(sameOrigin.requests, [
+    { url: "https://primary.invalid/custom/v1/orient", auth: `Bearer ${primaryToken}` },
+  ]);
 });
 
 test("src/team/cli.ts avoids node:* and cloudflare:* imports", () => {

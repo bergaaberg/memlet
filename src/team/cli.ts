@@ -210,6 +210,19 @@ async function readJsonFromStdin(io: TeamCliIO): Promise<Record<string, unknown>
   return parsed;
 }
 
+function parseOrigin(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new CliError("invalid", CLI_EXIT_CODES.invalid, "Invalid service URL.");
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.origin === "null") {
+    throw new CliError("invalid", CLI_EXIT_CODES.invalid, "Invalid service URL.");
+  }
+  return parsed.origin;
+}
+
 async function resolveConnection(
   globals: Map<string, string>,
   io: TeamCliIO,
@@ -236,6 +249,26 @@ async function resolveConnection(
     }
   }
 
+  // Bind config-file credentials to their configured URL origin.
+  if (!explicitToken && fileConfig?.token && explicitUrl) {
+    if (!fileConfig.url) {
+      throw new CliError(
+        "origin_mismatch",
+        CLI_EXIT_CODES.unauthorized,
+        "Refusing to send configured credentials without a configured URL origin; provide MEMLET_TEAM_TOKEN or a matching config.",
+      );
+    }
+    const configOrigin = parseOrigin(fileConfig.url);
+    const overrideOrigin = parseOrigin(explicitUrl);
+    if (overrideOrigin !== configOrigin) {
+      throw new CliError(
+        "origin_mismatch",
+        CLI_EXIT_CODES.unauthorized,
+        "Refusing to send configured credentials to a different origin; provide MEMLET_TEAM_TOKEN or a matching config.",
+      );
+    }
+  }
+
   const url = explicitUrl ?? fileConfig?.url;
   const token = explicitToken ?? fileConfig?.token;
   const basePath = explicitBasePath ?? fileConfig?.basePath;
@@ -243,6 +276,7 @@ async function resolveConnection(
   if (!url || !token) {
     throw new CliError("unauthorized", CLI_EXIT_CODES.unauthorized, "Missing service URL or credentials.");
   }
+  parseOrigin(url);
   return { url, token, basePath };
 }
 

@@ -82,7 +82,7 @@ The `memlet-team` CLI (`bin/memlet-team.mjs`, backed by runtime-agnostic `src/te
 
 Commands: `orient`, `search`, `get`, `propose` (accepts proposal JSON via `--stdin`), `list-pending`, `pending`, `review` (accepts `--stdin`), `history`, `restore`, and `--help`.
 
-Credentials are read from `MEMLET_TEAM_TOKEN` (with `MEMLET_TEAM_URL` / `--url`) or a protected JSON config file (`--config`, `MEMLET_TEAM_CONFIG`, or `~/.config/memlet/team.json`) containing `{ url, token, basePath? }`. The config file must not be group- or world-readable (`chmod 600`). Passing `--token` on the command line is rejected.
+Credentials are read from `MEMLET_TEAM_TOKEN` (with `MEMLET_TEAM_URL` / `--url`) or a protected JSON config file (`--config`, `MEMLET_TEAM_CONFIG`, or `~/.config/memlet/team.json`) containing `{ url, token, basePath? }`. The config file must not be group- or world-readable (`chmod 600`). Passing `--token` on the command line is rejected. Config-file credentials are bound to the configured URL origin: same-origin path overrides work, while overriding scheme, host, or port requires supplying `MEMLET_TEAM_TOKEN` explicitly.
 
 | Exit code | Meaning |
 | --- | --- |
