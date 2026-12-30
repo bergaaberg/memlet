@@ -1,0 +1,136 @@
+{
+  "version": 1,
+  "workspace": "ws-acme",
+  "registry": [
+    {
+      "alias": "pr/alpha-17",
+      "scope": "project/fern",
+      "sourceType": "pr",
+      "repoId": "gh:1001",
+      "sourceId": "17",
+      "path": null,
+      "sourceRev": "1111111111111111111111111111111111111111",
+      "priorAlias": null,
+      "expectValid": true
+    },
+    {
+      "alias": "pr/beta-17",
+      "scope": "project/pine",
+      "sourceType": "pr",
+      "repoId": "gh:2002",
+      "sourceId": "17",
+      "path": null,
+      "sourceRev": "2222222222222222222222222222222222222222",
+      "priorAlias": null,
+      "expectValid": true
+    },
+    {
+      "alias": "file/runbook-v1",
+      "scope": "project/fern",
+      "sourceType": "file",
+      "repoId": "gh:1001",
+      "sourceId": null,
+      "path": "services/edge/workers/authentication/providers/oauth/docs/very-long-nested-operational-directory-structure/runbooks/certificate-rotation-and-disaster-recovery-procedure.md",
+      "sourceRev": "a3f4c8d9e0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5",
+      "priorAlias": null,
+      "expectValid": true
+    },
+    {
+      "alias": "file/runbook-v2-renamed",
+      "scope": "project/fern",
+      "sourceType": "file",
+      "repoId": "gh:1001",
+      "sourceId": null,
+      "path": "docs/runbooks/cert-rotation.md",
+      "sourceRev": "b4e5d6c7f8a90123456789abcdef0123456789ab",
+      "priorAlias": "file/runbook-v1",
+      "expectValid": true
+    }
+  ],
+  "invalidEntries": [
+    {
+      "case": "path_traversal",
+      "alias": "file/bad-traversal",
+      "scope": "project/fern",
+      "sourceType": "file",
+      "repoId": "gh:1001",
+      "sourceId": null,
+      "path": "docs/../../etc/passwd",
+      "sourceRev": "a3f4c8d9e0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5",
+      "expectValid": false
+    },
+    {
+      "case": "embedded_credentials_repo",
+      "alias": "pr/bad-creds",
+      "scope": "project/fern",
+      "sourceType": "pr",
+      "repoId": "https://alice:hunter2@github.com/org/repo",
+      "sourceId": "17",
+      "path": null,
+      "sourceRev": null,
+      "expectValid": false
+    },
+    {
+      "case": "secret_like_alias",
+      "alias": "sk_live_aaaaaaaaaaaaaaaa",
+      "scope": "project/fern",
+      "sourceType": "pr",
+      "repoId": "gh:1001",
+      "sourceId": "18",
+      "path": null,
+      "sourceRev": null,
+      "expectValid": false
+    },
+    {
+      "case": "short_non_hex_sha",
+      "alias": "file/bad-sha",
+      "scope": "project/fern",
+      "sourceType": "file",
+      "repoId": "gh:1001",
+      "sourceId": null,
+      "path": "docs/runbook.md",
+      "sourceRev": "not-a-full-sha",
+      "expectValid": false
+    },
+    {
+      "case": "leading_slash_path",
+      "alias": "file/abs-path",
+      "scope": "project/fern",
+      "sourceType": "file",
+      "repoId": "gh:1001",
+      "sourceId": null,
+      "path": "/etc/hosts",
+      "sourceRev": "a3f4c8d9e0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5",
+      "expectValid": false
+    }
+  ],
+  "scenarios": [
+    {
+      "case": "same_pr_number_distinct_repos",
+      "event": { "sourceType": "pr", "repoId": "gh:1001", "sourceId": "17" },
+      "expectedMatchedAliases": ["pr/alpha-17"],
+      "expectedUnmatchedAliases": ["pr/beta-17"]
+    },
+    {
+      "case": "renamed_file_preserves_old_alias_immutably",
+      "oldAlias": "file/runbook-v1",
+      "newAlias": "file/runbook-v2-renamed",
+      "expectOldPathUnchanged": true,
+      "expectNewPriorAlias": "file/runbook-v1"
+    },
+    {
+      "case": "orphaned_legacy_alias_ignored_by_automation",
+      "legacyTopicAlias": "pr/17",
+      "event": { "sourceType": "pr", "repoId": "gh:1001", "sourceId": "17" },
+      "expectReadableIfAuthorized": true,
+      "expectMatchedByAutomation": false
+    },
+    {
+      "case": "redacted_read_hides_registry_fields",
+      "readerHasTopicRead": true,
+      "readerHasEvidenceRead": false,
+      "expectedRecordSource": null,
+      "expectedPromptContainsRegistryFields": false
+    }
+  ]
+}
