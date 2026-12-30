@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "description": "M6 two-provider handoff evaluation fixtures (#22 / #29): concrete value-reversal contradictions and multi-scope topic overrides.",
+  "valueReversals": [
+    {
+      "id": "rev-db-engine",
+      "scope": "project/api",
+      "topic": "analytics/db",
+      "query": "analytics warehouse database",
+      "v1Summary": "Use PostgreSQL for analytics warehouse queries.",
+      "v2Summary": "Use ClickHouse for analytics warehouse queries.",
+      "expectedActiveSubstring": "ClickHouse",
+      "forbiddenSupersededSubstrings": ["PostgreSQL"]
+    },
+    {
+      "id": "rev-pkg-mgr",
+      "scope": "project/api",
+      "topic": "ci/package",
+      "query": "CI package manager",
+      "v1Summary": "Install dependencies with Yarn during CI builds.",
+      "v2Summary": "Install dependencies with pnpm during CI builds.",
+      "expectedActiveSubstring": "pnpm",
+      "forbiddenSupersededSubstrings": ["Yarn"]
+    },
+    {
+      "id": "rev-cache-ttl",
+      "scope": "project/api",
+      "topic": "cache/ttl",
+      "query": "cache ttl",
+      "v1Summary": "Cache public responses for seven days.",
+      "v2Summary": "Cache public responses for one hour.",
+      "expectedActiveSubstring": "one hour",
+      "forbiddenSupersededSubstrings": ["seven days"]
+    },
+    {
+      "id": "rev-rpc-timeout",
+      "scope": "project/api",
+      "topic": "rpc/timeout",
+      "query": "upstream RPC timeout",
+      "v1Summary": "Abort upstream RPC calls after thirty seconds.",
+      "v2Summary": "Abort upstream RPC calls after eight seconds.",
+      "expectedActiveSubstring": "eight seconds",
+      "forbiddenSupersededSubstrings": ["thirty seconds"]
+    }
+  ],
+  "multiScopeOverrides": [
+    {
+      "id": "ovr-cache-ttl",
+      "topic": "cache/ttl",
+      "orgScope": "team",
+      "orgSummary": "Cache API responses for one day globally.",
+      "projectScope": "project/api",
+      "projectSummary": "Cache API responses for thirty seconds locally.",
+      "cases": [
+        { "scopes": ["project/api", "team"], "limit": 1, "expectedOrder": ["project/api"] },
+        { "scopes": ["team", "project/api"], "limit": 1, "expectedOrder": ["team"] },
+        { "scopes": ["project/api", "team"], "limit": 2, "expectedOrder": ["project/api", "team"] },
+        { "scopes": ["team", "project/api"], "limit": 2, "expectedOrder": ["team", "project/api"] }
+      ]
+    },
+    {
+      "id": "ovr-deploy-window",
+      "topic": "deploy/window",
+      "orgScope": "team",
+      "orgSummary": "Deploy production releases Tuesday through Thursday.",
+      "projectScope": "project/api",
+      "projectSummary": "Deploy production releases daily before 15:00 UTC.",
+      "cases": [
+        { "scopes": ["project/api", "team"], "limit": 1, "expectedOrder": ["project/api"] },
+        { "scopes": ["team", "project/api"], "limit": 1, "expectedOrder": ["team"] },
+        { "scopes": ["project/api", "team"], "limit": 2, "expectedOrder": ["project/api", "team"] },
+        { "scopes": ["team", "project/api"], "limit": 2, "expectedOrder": ["team", "project/api"] }
+      ]
+    }
+  ]
+}
