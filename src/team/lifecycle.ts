@@ -1006,9 +1006,10 @@ export function applyFileEvent(
         revision: number;
         availability: RecordView["availability"];
         ref: string;
+        observed_source_seq: number;
       }>(
         db,
-        "SELECT seq, generation_id, kind, revision, availability, ref FROM team_topics WHERE scope=? AND status='current' ORDER BY seq ASC",
+        "SELECT seq, generation_id, kind, revision, availability, ref, observed_source_seq FROM team_topics WHERE scope=? AND status='current' ORDER BY seq ASC",
         scope,
       );
 
@@ -1045,7 +1046,7 @@ export function applyFileEvent(
           continue;
         }
 
-        const lastSeq = wm?.last_source_seq ?? 0;
+        const lastSeq = Math.max(wm?.last_source_seq ?? 0, row.observed_source_seq);
         const verifiedRev = wm?.last_verified_rev ?? matchingMap.get(effectiveAlias) ?? null;
 
         let isStale = false;

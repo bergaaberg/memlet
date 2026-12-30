@@ -542,7 +542,7 @@ export function applyFileEvent(db, identity, policy, event, options = {}) {
         }
         const outcomes = [];
         if (matchingMap.size > 0) {
-            const currentRows = rows(db, "SELECT seq, generation_id, kind, revision, availability, ref FROM team_topics WHERE scope=? AND status='current' ORDER BY seq ASC", scope);
+            const currentRows = rows(db, "SELECT seq, generation_id, kind, revision, availability, ref, observed_source_seq FROM team_topics WHERE scope=? AND status='current' ORDER BY seq ASC", scope);
             for (const row of currentRows) {
                 const wm = rows(db, `SELECT effective_evidence_alias, effective_evidence_revision, last_source_seq, last_verified_rev
           FROM team_topic_watermarks
@@ -562,7 +562,7 @@ export function applyFileEvent(db, identity, policy, event, options = {}) {
                     });
                     continue;
                 }
-                const lastSeq = wm?.last_source_seq ?? 0;
+                const lastSeq = Math.max(wm?.last_source_seq ?? 0, row.observed_source_seq);
                 const verifiedRev = wm?.last_verified_rev ?? matchingMap.get(effectiveAlias) ?? null;
                 let isStale = false;
                 if (ordering.mode === "source_seq") {
