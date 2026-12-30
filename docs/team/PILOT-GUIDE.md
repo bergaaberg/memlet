@@ -27,12 +27,12 @@ node eval/team/pilot-walkthrough.ts
 
 This script starts a disposable loopback HTTP server (`127.0.0.1`) backed by a file-backed WAL SQLite database, writes two `chmod 600` config files (`ana.json` and `ben.json`), and exercises real `bin/memlet-team-mcp.mjs` and `bin/memlet-team.mjs` subprocesses:
 
-1. `ana` (MCP, `read` + `propose` only) submits a private note in `private/ana` and a shared decision (`rev 1`, PostgreSQL) in `project/fern`.
-2. `ana` attempts to self-approve (`review`) and is refused with exit code `4` (`missing`).
+1. `ana` (MCP, `read` + `propose` + `approve` **only** on her personal `private/ana`; `read` + `propose` only on `project/fern`) submits a private note in `private/ana`, approves it in `private/ana`, confirms positive-control reads (`get` + `search` return the active private record), and submits a shared decision (`rev 1`, PostgreSQL) in `project/fern`.
+2. `ana` attempts to self-approve (`review`) in `project/fern` and is refused with exit code `4` (`missing`).
 3. `ben` (CLI, `read` + `propose` + `approve` on `project/fern`, zero rights on `private/ana`) lists pending proposals, inspects evidence `pr/17`, approves `rev 1`, and discovers it via `search` and `get`.
-4. `ben` queries `private/ana` directly (`get` → exit code `4`, `missing`) and includes `private/ana` in `search` (`0` hits, zero leaked scope names or words).
+4. `ben` queries the **active** private record in `private/ana` directly (`get` → exit code `4`, `missing`) and includes `private/ana` in `search` (`0` hits, zero leaked scope names, topics, summaries, or IDs).
 5. `ana` submits a correction (`rev 2`, ClickHouse, `base: 1`) over MCP; `ben` approves it over CLI.
-6. The server closes and reopens the WAL SQLite file (`reopenDb()`). `ben` verifies `search` and `get` return only `rev 2` (PostgreSQL absent from current results), `history` shows `[2, 1]` (`["current", "superseded"]`), and `readWrites === 0`.
+6. The server closes and reopens the WAL SQLite file (`reopenDb()`). `ana` still reads her active private record, while `ben` is still refused (`4`) on `private/ana`, `ben`'s `search` and `get` return only `rev 2` (PostgreSQL absent from current results), `history` shows `[2, 1]` (`["current", "superseded"]`), and `readWrites === 0`.
 7. `ana` submits a stale `base: 0` proposal and is refused with exit code `5` (`conflict`).
 
 Expected sanitized JSON output (IDs vary per run; zero tokens printed):
@@ -40,6 +40,9 @@ Expected sanitized JSON output (IDs vary per run; zero tokens printed):
 ```json
 {
   "identities": ["ana", "ben"],
+  "privateNoteId": "<uuid>",
+  "anaPrivateGetRevision": 1,
+  "anaPrivateSearchHits": 1,
   "rev1Id": "<uuid>",
   "rev2Id": "<uuid>",
   "nonApproverReviewExitCode": 4,
@@ -76,10 +79,12 @@ export ANA_CFG="/path/printed/by/serve/ana.json"
 export BEN_CFG="/path/printed/by/serve/ben.json"
 ```
 
-1. **Private note (`ana`, `private/ana`):**
+1. **Private note (`ana`, `private/ana`) — propose, approve, and verify positive control:**
+
+   *(This synthetic server grants `ana` `approve` only on her personal `private/ana` scope so the private note is active before testing `ben`'s denial in Step 5. Shared scope `project/fern` strictly denies self-approval for `ana`.)*
 
    ```sh
-   node bin/memlet-team.mjs propose \
+   PRIV_ID=$(node bin/memlet-team.mjs propose \
      --config "$ANA_CFG" \
      --scope private/ana \
      --topic ops/oncall \
@@ -87,7 +92,18 @@ export BEN_CFG="/path/printed/by/serve/ben.json"
      --summary "Rotate staging pager token on Tuesday." \
      --source-ref note/1 \
      --request guide-private-1 \
-     --base 0
+     --base 0 | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.id);")
+
+   node bin/memlet-team.mjs review \
+     --config "$ANA_CFG" \
+     --scope private/ana \
+     --id "$PRIV_ID" \
+     --base 0 \
+     --action approve \
+     --reason "Personal on-call note."
+
+   node bin/memlet-team.mjs get --config "$ANA_CFG" --scope private/ana --topic ops/oncall
+   node bin/memlet-team.mjs search --config "$ANA_CFG" --scope private/ana --query "pager"
    ```
 
 2. **Shared decision proposal rev 1 (`ana`, `project/fern`):**
@@ -199,18 +215,21 @@ export BEN_CFG="/path/printed/by/serve/ben.json"
 
 ## 4. Connecting agent clients & live cross-provider pilot
 
-To connect Claude Code (`.mcp.json`) or Cursor (`.cursor/mcp.json`) to a Team HTTP server, point `MEMLET_TEAM_CONFIG` at a `chmod 600` JSON config file (`{ "url": "...", "token": "..." }`) — never embed tokens in repository config files:
+To connect Claude Code (`.mcp.json`) or Cursor (`.cursor/mcp.json`) to a Team HTTP server from a built repository checkout (including when started from outside the repository), point `node` at the absolute path to `bin/memlet-team-mcp.mjs` and set `MEMLET_TEAM_CONFIG` to a `chmod 600` JSON config file (`{ "url": "...", "token": "..." }`) — never embed tokens in repository config files:
 
 ```json
 {
   "mcpServers": {
     "memlet-team": {
-      "command": "memlet-team-mcp",
+      "command": "node",
+      "args": ["/absolute/path/to/memlet/bin/memlet-team-mcp.mjs"],
       "env": { "MEMLET_TEAM_CONFIG": "/path/to/team.json" }
     }
   }
 }
 ```
+
+> **Note:** The bare `"command": "memlet-team-mcp"` binary name is only available on `node_modules/.bin` or `PATH` after installing `memlet` as a package dependency (e.g., `pnpm add`, `npm install`, or a global install) — not after a clean repository checkout build.
 
 ### Live cross-provider pilot (#22)
 
@@ -233,10 +252,14 @@ node eval/team/pilot-live.ts --live
 | `propose` | `propose`, `restore` (creates pending proposal) | Agents & humans | Requires `read`. Never activates knowledge without review. |
 | `approve` | `listPending`, `pending`, `review`, `reverifyTopic` | Human reviewers only | Requires `read`. Avoid granting to autonomous agents. |
 | `automate` | `applyTrackerEvent`, `applyFileEvent`, `archiveExpiredEpisodes` | Trusted host automation | Host-only (`memlet/team/lifecycle`). Never exposed over HTTP/CLI/MCP. |
-| `admin` | `exportScope`, `purgeKnowledge` | Trusted operators | Host-only (`memlet/team/maintenance`). Implies no other right. |
+| `admin` | `exportScope`, `purgeKnowledge` | Trusted operators | **Requires `read` + `admin` on target scope** (`src/team/maintenance.ts:170`). Host-only (`memlet/team/maintenance`). `admin` alone implies no other right. |
 
 Key boundary rules (full contract in [TEAM.md](../../TEAM.md)):
 - **Exact scopes only:** Scope names (`project/fern`, `team`, `private/ana`) are opaque identifiers. Parent/child names never imply access.
+- **Exact-scope operations vs mixed-scope filtering:**
+  - Single-scope reads and writes (`get`, `history`, `listPending`, `pending`, `review`, `propose`, `restore`) check the exact requested scope and **fail closed** with HTTP `404` / `missing` (CLI exit `4`) when unauthorized — indistinguishable from a nonexistent record.
+  - Multi-scope reads (`orient`, `search`) intersect requested `scopes` with permitted `read` scopes before querying and **silently omit** denied scopes with zero leaked scope names, topics, summaries, IDs, or hidden counts.
+- **Personal vs shared approval:** Personal scopes (`private/<actor>`) may grant owner self-approval, while shared scopes (`project/*`, `team`) separate agent proposers from human reviewers.
 - **Credential-bound identity:** HTTP authenticates both `actor` and `client` exclusively from the token inside `authenticate` — never from request headers or tool arguments. Resolve grants before opening a SQLite transaction.
 - **Config security:** CLI and MCP refuse `--token` flags, require `chmod 600` config files, and bind file credentials to their configured URL origin.
 - **Restricted MCP surface:** `memlet-team-mcp` exposes only `memlet_orient`, `memlet_search`, `memlet_get`, and `memlet_propose`. Review, queue listing, history, restore, lifecycle, and maintenance are omitted.

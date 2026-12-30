@@ -1,5 +1,5 @@
 // Run with `node eval/team/pilot-walkthrough.ts` after `pnpm build`.
-// Use `--serve [--port <n>] [--db <path>]` for the interactive CLI walkthrough in docs/team/PILOT-GUIDE.md.
+// Use `--serve [--port <n>]` for the interactive CLI walkthrough in docs/team/PILOT-GUIDE.md.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -24,7 +24,7 @@ const PILOT_TOKENS = new Map<string, Principal>([
 const PILOT_POLICY: Policy = {
   allows: ({ actor }, scope, right) => {
     if (scope === "private/ana") {
-      return actor === "ana" && (right === "read" || right === "propose");
+      return actor === "ana" && (right === "read" || right === "propose" || right === "approve");
     }
     if (scope !== "project/fern") return false;
     return (
@@ -54,11 +54,10 @@ export type PilotServer = {
 };
 
 export async function startPilotServer(
-  options: { port?: number; dbPath?: string; dir?: string } = {},
+  options: { port?: number } = {},
 ): Promise<PilotServer> {
-  const ownsDir = options.dir === undefined;
-  const dir = options.dir ?? mkdtempSync(join(tmpdir(), "memlet-pilot-"));
-  const dbPath = options.dbPath ?? join(dir, "pilot.sqlite");
+  const dir = mkdtempSync(join(tmpdir(), "memlet-pilot-"));
+  const dbPath = join(dir, "pilot.sqlite");
   let db = openPilotDb(dbPath);
   migrateTeam(db);
 
@@ -120,9 +119,7 @@ export async function startPilotServer(
       closed = true;
       await new Promise<void>((done, fail) => server.close((err) => (err ? fail(err) : done())));
       db.close();
-      if (ownsDir) {
-        rmSync(dir, { recursive: true, force: true });
-      }
+      rmSync(dir, { recursive: true, force: true });
     },
   };
 }
@@ -163,6 +160,9 @@ async function runCliJson<T>(args: string[]): Promise<T> {
 
 export type PilotWalkthroughSummary = {
   identities: string[];
+  privateNoteId: string;
+  anaPrivateGetRevision: number;
+  anaPrivateSearchHits: number;
   rev1Id: string;
   rev2Id: string;
   nonApproverReviewExitCode: number;
@@ -185,7 +185,7 @@ export async function runPilotWalkthrough(): Promise<PilotWalkthroughSummary> {
   try {
     await anaMcp.init();
 
-    // 1. Private note (ana via MCP)
+    // 1. Private note (ana proposes via MCP, approves in her personal scope, verifies active read + search)
     const privateNote = await anaMcp.client.propose({
       scope: "private/ana",
       topic: "ops/oncall",
@@ -196,6 +196,41 @@ export async function runPilotWalkthrough(): Promise<PilotWalkthroughSummary> {
       request: "pilot-private-1",
     });
     assert.equal(privateNote.status, "pending");
+
+    const privateApproved = await runCliJson<RecordView>([
+      "review",
+      "--config",
+      server.anaConfigPath,
+      "--scope",
+      "private/ana",
+      "--id",
+      privateNote.id,
+      "--base",
+      "0",
+      "--action",
+      "approve",
+      "--reason",
+      "Personal on-call note.",
+    ]);
+    assert.equal(privateApproved.status, "current");
+    assert.equal(privateApproved.revision, 1);
+
+    let readWrites = 0;
+    let maxTokens = 0;
+    const beforePrivRead = server.totalChanges();
+    const anaPrivateGet = await anaMcp.client.get({ scope: "private/ana", topic: "ops/oncall" });
+    const anaPrivateSearch = await anaMcp.client.search({ scopes: ["private/ana"], query: "pager" });
+    readWrites += server.totalChanges() - beforePrivRead;
+    maxTokens = Math.max(maxTokens, anaPrivateSearch.tokens);
+    assert.equal(anaPrivateGet.id, privateNote.id);
+    assert.equal(anaPrivateGet.revision, 1);
+    assert.equal(anaPrivateGet.status, "current");
+    assert.equal(anaPrivateGet.summary.includes("pager"), true);
+    assert.deepEqual(
+      anaPrivateSearch.results.map((h) => h.id),
+      [privateNote.id],
+    );
+    assert.ok(anaPrivateSearch.tokens <= 1500);
 
     // 2. Shared decision rev 1 (ana via MCP)
     const rev1Proposal = await anaMcp.client.propose({
@@ -270,8 +305,6 @@ export async function runPilotWalkthrough(): Promise<PilotWalkthroughSummary> {
     assert.equal(approved1.revision, 1);
 
     // 5. Discovery & zero read-write check (ben via CLI)
-    let readWrites = 0;
-    let maxTokens = 0;
     const beforeRead1 = server.totalChanges();
     const search1 = await runCliJson<Packet>([
       "search",
@@ -326,7 +359,8 @@ export async function runPilotWalkthrough(): Promise<PilotWalkthroughSummary> {
     ]);
     assert.equal(deniedSearch.results.length, 0);
     const deniedSearchJson = JSON.stringify(deniedSearch);
-    assert.doesNotMatch(deniedSearchJson, /private\/ana|pager|Tuesday/);
+    assert.doesNotMatch(deniedSearchJson, /private\/ana|ops\/oncall|pager|Tuesday/);
+    assert.equal(deniedSearchJson.includes(privateNote.id), false);
     maxTokens = Math.max(maxTokens, deniedSearch.tokens);
 
     // 7. Correction rev 2 (ana proposes via MCP, ben approves via CLI)
@@ -368,9 +402,23 @@ export async function runPilotWalkthrough(): Promise<PilotWalkthroughSummary> {
     assert.equal(approved2.status, "current");
     assert.equal(approved2.revision, 2);
 
-    // 8. Reopen WAL SQLite DB and verify post-correction state
+    // 8. Reopen WAL SQLite DB and verify post-correction state & private isolation persistence
     server.reopenDb();
     const beforeRead2 = server.totalChanges();
+    const anaPrivateAfterRestart = await anaMcp.client.get({ scope: "private/ana", topic: "ops/oncall" });
+    assert.equal(anaPrivateAfterRestart.revision, 1);
+    assert.equal(anaPrivateAfterRestart.id, privateNote.id);
+    const benPrivateAfterRestart = await runCliRaw([
+      "get",
+      "--config",
+      server.benConfigPath,
+      "--scope",
+      "private/ana",
+      "--topic",
+      "ops/oncall",
+    ]);
+    assert.equal(benPrivateAfterRestart.code, 4);
+    assert.equal((JSON.parse(benPrivateAfterRestart.stderr) as { code: string }).code, "missing");
     const search2 = await runCliJson<Packet>([
       "search",
       "--config",
@@ -445,6 +493,9 @@ export async function runPilotWalkthrough(): Promise<PilotWalkthroughSummary> {
 
     return {
       identities: ["ana", "ben"],
+      privateNoteId: privateNote.id,
+      anaPrivateGetRevision: anaPrivateGet.revision,
+      anaPrivateSearchHits: anaPrivateSearch.results.length,
       rev1Id: rev1Proposal.id,
       rev2Id: rev2Proposal.id,
       nonApproverReviewExitCode: anaReview.code,
@@ -466,9 +517,8 @@ export async function runPilotWalkthrough(): Promise<PilotWalkthroughSummary> {
   }
 }
 
-function parseServeArgs(argv: readonly string[]): { port: number; dbPath?: string } {
+function parseServeArgs(argv: readonly string[]): { port: number } {
   let port = 8787;
-  let dbPath: string | undefined;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === "--serve") continue;
@@ -478,22 +528,16 @@ function parseServeArgs(argv: readonly string[]): { port: number; dbPath?: strin
       port = Number(raw);
       continue;
     }
-    if (arg === "--db") {
-      const raw = argv[++i];
-      if (!raw) throw new Error("Missing --db path.");
-      dbPath = raw;
-      continue;
-    }
     throw new Error(`Unknown flag: ${arg}`);
   }
-  return { port, dbPath };
+  return { port };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
   if (args.includes("--serve")) {
-    const { port, dbPath } = parseServeArgs(args);
-    const server = await startPilotServer({ port, dbPath });
+    const { port } = parseServeArgs(args);
+    const server = await startPilotServer({ port });
     process.stdout.write(
       `${JSON.stringify({
         url: server.url,
