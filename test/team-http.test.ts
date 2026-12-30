@@ -440,6 +440,92 @@ test("onRequest logs omit credentials, headers, and memory bodies", async () => 
   assert.ok(!serialized.includes(secretRef));
 });
 
+test("teamHttpClient rejects malformed or mismatched HTTP 200 responses without echoing body", async () => {
+  const cases: { name: string; body: string; call: (c: ReturnType<typeof teamHttpClient>) => Promise<unknown>; leak: string }[] = [
+    {
+      name: "orient with non-packet object",
+      body: JSON.stringify({ message: "not a packet sentinel-1" }),
+      call: (c) => c.orient({ scopes: [key.scope] }),
+      leak: "sentinel-1",
+    },
+    {
+      name: "search with bad hit entry",
+      body: JSON.stringify({ orientation: [], results: [{ id: "only-id-sentinel-2" }], prompt: "", tokens: 0 }),
+      call: (c) => c.search({ scopes: [key.scope], query: "site_moves" }),
+      leak: "sentinel-2",
+    },
+    {
+      name: "get with non-JSON HTML body",
+      body: "<html>sentinel-body-leak</html>",
+      call: (c) => c.get(key),
+      leak: "sentinel-body-leak",
+    },
+    {
+      name: "get with partial record",
+      body: JSON.stringify({ scope: key.scope, topic: key.topic, summary: "sentinel-partial" }),
+      call: (c) => c.get(key),
+      leak: "sentinel-partial",
+    },
+    {
+      name: "propose with unknown status",
+      body: JSON.stringify({
+        scope: key.scope,
+        topic: key.topic,
+        id: "id-1",
+        kind: "decision",
+        summary: "sentinel-status",
+        base: 0,
+        revision: null,
+        restoredFrom: null,
+        availability: "active",
+        source: null,
+        author: "ana",
+        client: "cli",
+        created: 1,
+        reviewer: null,
+        reason: null,
+        reviewed: null,
+        status: "approved",
+      }),
+      call: (c) => c.propose(draft),
+      leak: "sentinel-status",
+    },
+    {
+      name: "listPending with non-array body",
+      body: JSON.stringify({ items: [], note: "sentinel-list" }),
+      call: (c) => c.listPending({ scope: key.scope }),
+      leak: "sentinel-list",
+    },
+    {
+      name: "history with invalid array item",
+      body: JSON.stringify([{ scope: key.scope, sentinel: "sentinel-hist" }]),
+      call: (c) => c.history(key),
+      leak: "sentinel-hist",
+    },
+  ];
+
+  for (const tc of cases) {
+    const client = teamHttpClient({
+      baseUrl: "http://127.0.0.1",
+      fetch: async () =>
+        new Response(tc.body, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    await assert.rejects(
+      () => tc.call(client),
+      (err: unknown) => {
+        assert.ok(err instanceof TeamHttpError, `${tc.name}: expected TeamHttpError`);
+        assert.equal(err.status, 200, tc.name);
+        assert.equal(err.code, "invalid_response", tc.name);
+        assert.ok(!err.message.includes(tc.leak), `${tc.name}: leaked body`);
+        return true;
+      },
+    );
+  }
+});
+
 test("src/team/http.ts avoids node:* and cloudflare:* imports", () => {
   const source = readFileSync(new URL("../src/team/http.ts", import.meta.url), "utf8");
   assert.doesNotMatch(source, /from\s+["'](?:node|cloudflare):/);

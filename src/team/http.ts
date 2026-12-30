@@ -1,4 +1,4 @@
-import { TeamError, type Team } from "./contract.ts";
+import { kinds, TeamError, type Team } from "./contract.ts";
 
 export const TEAM_HTTP_OPERATIONS = [
   "propose",
@@ -62,6 +62,9 @@ const ERROR_STATUS: Record<TeamError["code"], number> = {
 };
 
 const TEAM_ERROR_CODES = new Set<string>(Object.keys(ERROR_STATUS));
+const TOPIC_KINDS = new Set<string>(kinds);
+const RECORD_STATUSES = new Set<string>(["pending", "rejected", "current", "superseded"]);
+const AVAILABILITY_STATES = new Set<string>(["active", "needs_review", "invalidated", "archived"]);
 const OPERATIONS = new Set<string>(TEAM_HTTP_OPERATIONS);
 const DEFAULT_BASE_PATH = "/v1";
 const DEFAULT_MAX_BODY_BYTES = 16_384;
@@ -174,6 +177,106 @@ function isValidPayload(operation: TeamOperation, body: unknown): boolean {
         isOptionalSafeInt(body.budget) &&
         isOptionalSafeInt(body.limit)
       );
+  }
+}
+
+function isTopicKind(value: unknown): boolean {
+  return isString(value) && TOPIC_KINDS.has(value);
+}
+
+function isEvidence(value: unknown): boolean {
+  return (
+    isPlainObject(value) &&
+    hasOnlyKeys(value, ["scope", "ref"]) &&
+    isString(value.scope) &&
+    isString(value.ref)
+  );
+}
+
+function isHit(value: unknown): boolean {
+  return (
+    isPlainObject(value) &&
+    hasOnlyKeys(value, ["scope", "topic", "id", "revision", "summary", "kind"]) &&
+    isString(value.scope) &&
+    isString(value.topic) &&
+    isString(value.id) &&
+    isSafeInt(value.revision) &&
+    isString(value.summary) &&
+    isTopicKind(value.kind)
+  );
+}
+
+function isPacket(value: unknown): boolean {
+  return (
+    isPlainObject(value) &&
+    hasOnlyKeys(value, ["orientation", "results", "prompt", "tokens"]) &&
+    Array.isArray(value.orientation) &&
+    value.orientation.every(isHit) &&
+    Array.isArray(value.results) &&
+    value.results.every(isHit) &&
+    isString(value.prompt) &&
+    isSafeInt(value.tokens)
+  );
+}
+
+function isRecordView(value: unknown): boolean {
+  return (
+    isPlainObject(value) &&
+    hasOnlyKeys(value, [
+      "scope",
+      "topic",
+      "id",
+      "kind",
+      "summary",
+      "base",
+      "revision",
+      "restoredFrom",
+      "availability",
+      "source",
+      "author",
+      "client",
+      "created",
+      "reviewer",
+      "reason",
+      "reviewed",
+      "status",
+    ]) &&
+    isString(value.scope) &&
+    isString(value.topic) &&
+    isString(value.id) &&
+    isTopicKind(value.kind) &&
+    isString(value.summary) &&
+    isSafeInt(value.base) &&
+    (value.revision === null || isSafeInt(value.revision)) &&
+    (value.restoredFrom === null || isSafeInt(value.restoredFrom)) &&
+    isString(value.availability) &&
+    AVAILABILITY_STATES.has(value.availability) &&
+    (value.source === null || isEvidence(value.source)) &&
+    isString(value.author) &&
+    isString(value.client) &&
+    isSafeInt(value.created) &&
+    (value.reviewer === null || isString(value.reviewer)) &&
+    (value.reason === null || isString(value.reason)) &&
+    (value.reviewed === null || isSafeInt(value.reviewed)) &&
+    isString(value.status) &&
+    RECORD_STATUSES.has(value.status)
+  );
+}
+
+function isValidResponse(operation: TeamOperation, data: unknown): boolean {
+  switch (operation) {
+    case "orient":
+    case "search":
+      return isPacket(data);
+    case "listPending":
+    case "history":
+      return Array.isArray(data) && data.every(isRecordView);
+    case "propose":
+    case "pending":
+    case "review":
+    case "get":
+    case "restore":
+      return isRecordView(data);
   }
 }
 
@@ -346,7 +449,16 @@ export function teamHttpClient(options: TeamHttpClientOptions): AsyncTeam {
       body: JSON.stringify(input),
     });
     if (response.ok) {
-      return (await response.json()) as ReturnType<Team[K]>;
+      let payload: unknown;
+      try {
+        payload = await response.json();
+      } catch {
+        throw new TeamHttpError(response.status, "invalid_response");
+      }
+      if (!isValidResponse(operation, payload)) {
+        throw new TeamHttpError(response.status, "invalid_response");
+      }
+      return payload as ReturnType<Team[K]>;
     }
     let code = "internal";
     try {
