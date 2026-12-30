@@ -55,6 +55,27 @@ Reader get for the first topic and writer retry with a new key but obsolete base
 {"code":"conflict"}
 ```
 
+## Authenticated HTTP adapter
+
+The optional `memlet/team/http` entry point exposes the frozen contract over Web Fetch `Request`/`Response` with no Node or Cloudflare imports. `teamHttpHandler(authenticate, options)` serves `POST /v1/<operation>` for `propose`, `listPending`, `pending`, `review`, `get`, `history`, `restore`, `orient` and `search`. `teamHttpClient({ baseUrl, headers })` provides a typed async client matching `eval/team/conformance.ts`.
+
+| HTTP status | Code | Meaning |
+| --- | --- | --- |
+| 400 | `invalid` | Malformed JSON, invalid payload shape/types, extra fields (including actor overrides), or `TeamError("invalid")` |
+| 401 | `unauthorized` | Missing, invalid, or revoked credential (checked before route dispatch) |
+| 404 | `missing` | Unknown route, or absent/denied scope or record |
+| 405 | `method_not_allowed` | Method other than `POST` (`Allow: POST`) |
+| 409 | `conflict` | Stale `base`, mismatched retry, or competing write |
+| 413 | `payload_too_large` | Body exceeds `maxBodyBytes` (default 16,384) |
+| 415 | `unsupported_media_type` | `Content-Type` is not `application/json` |
+| 429 | `full` | Actor reached the pending proposal cap |
+| 501 | `unsupported` | Backend missing required capabilities |
+| 500 | `internal` | Unexpected host or storage failure (details withheld) |
+
+Trusted deployment boundary: terminate TLS or bind to loopback only. Resolve both `actor` and `client` exclusively from the authenticated credential, never from request headers or body fields. Build the per-request grant snapshot inside `authenticate` before returning `team(db, principal, policy, pins)` — never await grant lookups inside a database transaction. Keep `migrateTeam` and `rebuildTeamIndex` off HTTP. Responses send `Cache-Control: no-store`, and `onRequest` logs only `{ method, operation, status, code, durationMs }` — never credentials, headers, or memory bodies.
+
+Run `node eval/team/http-example.ts` after `pnpm build` for a runnable local loopback server with three token-bound principals. Run `node --test test/team-http.test.ts` to execute the HTTP conformance and boundary suite.
+
 ## Contributor checkpoint
 
 1. Pick one unblocked story from [the epic](https://github.com/bergaaberg/memlet/issues/3). Keep transport code outside the embedded entry point. Bring changes to policy, schema, lifecycle or contract back for review.
