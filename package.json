@@ -23,10 +23,18 @@
     "./team/http": {
       "types": "./dist/team/http.d.ts",
       "default": "./dist/team/http.js"
+    },
+    "./team/cli": {
+      "types": "./dist/team/cli.d.ts",
+      "default": "./dist/team/cli.js"
     }
   },
+  "bin": {
+    "memlet-team": "./bin/memlet-team.mjs"
+  },
   "files": [
-    "dist"
+    "dist",
+    "bin"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",

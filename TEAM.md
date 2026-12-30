@@ -76,6 +76,27 @@ Trusted deployment boundary: terminate TLS or bind to loopback only. Resolve bot
 
 Run `node eval/team/http-example.ts` after `pnpm build` for a runnable local loopback server with three token-bound principals. Run `node --test test/team-http.test.ts` to execute the HTTP conformance and boundary suite.
 
+## JSON-first CLI
+
+The `memlet-team` CLI (`bin/memlet-team.mjs`, backed by runtime-agnostic `src/team/cli.ts` exported as `memlet/team/cli`) wraps `teamHttpClient` for shell workflows and scripting. Every command requires explicit `--scope`, writes strictly parseable JSON to `stdout` on success, and writes `{ code, message }` JSON to `stderr` on error without echoing credentials or memory bodies.
+
+Commands: `orient`, `search`, `get`, `propose` (accepts proposal JSON via `--stdin`), `list-pending`, `pending`, `review` (accepts `--stdin`), `history`, `restore`, and `--help`.
+
+Credentials are read from `MEMLET_TEAM_TOKEN` (with `MEMLET_TEAM_URL` / `--url`) or a protected JSON config file (`--config`, `MEMLET_TEAM_CONFIG`, or `~/.config/memlet/team.json`) containing `{ url, token, basePath? }`. The config file must not be group- or world-readable (`chmod 600`). Passing `--token` on the command line is rejected.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Success |
+| 1 | General or HTTP error |
+| 2 | Invalid arguments, payload, `--token` flag, or insecure config permissions |
+| 3 | Missing, invalid, or revoked credentials (`401`) |
+| 4 | Missing or denied scope/record (`404`) |
+| 5 | Revision conflict or mismatched retry (`409`) |
+| 6 | Pending proposal cap reached (`429`) |
+| 7 | Unsupported backend (`501`) |
+
+Run `node --test test/team-cli.test.ts` to execute the cross-process CLI handoff suite.
+
 ## Contributor checkpoint
 
 1. Pick one unblocked story from [the epic](https://github.com/bergaaberg/memlet/issues/3). Keep transport code outside the embedded entry point. Bring changes to policy, schema, lifecycle or contract back for review.
