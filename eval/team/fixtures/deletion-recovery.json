@@ -15,6 +15,7 @@
   "snapshot": {
     "snapshotId": "snap-2026-12-01",
     "watermarkLedgerSeq": 10,
+    "hasStableGenerationIds": true,
     "records": [
       {
         "id": "rec-gen1-rev1",
@@ -23,8 +24,8 @@
         "topic": "db/moves",
         "revision": 1,
         "status": "superseded",
-        "summary": "Old revision citing pr/17.",
-        "sourceRef": "pr/17"
+        "summary": "Old revision citing pr/shared-17.",
+        "sourceRef": "pr/shared-17"
       },
       {
         "id": "rec-gen1-rev2",
@@ -34,7 +35,7 @@
         "revision": 2,
         "status": "current",
         "summary": "Confidential transfer ownership note.",
-        "sourceRef": "pr/17"
+        "sourceRef": "file/dead-v2"
       },
       {
         "id": "rec-gen1-pending",
@@ -43,27 +44,106 @@
         "topic": "db/moves",
         "revision": 2,
         "status": "pending",
-        "summary": "Pending follow-up edit for confidential transfer.",
-        "sourceRef": "pr/17"
+        "summary": "Pending follow-up edit referencing live-v1.",
+        "sourceRef": "file/live-v1"
       },
       {
         "id": "rec-gen3-rev1",
         "generationId": "gen-33333333-3333-4333-8333-333333333333",
-        "scope": "team",
+        "scope": "project/fern",
         "topic": "ops/guide",
         "revision": 1,
         "status": "current",
-        "summary": "Unrelated team guideline.",
-        "sourceRef": "doc/guide"
+        "summary": "Surviving guideline sharing pr/shared-17.",
+        "sourceRef": "pr/shared-17"
       }
     ],
-    "evidenceBindings": [
-      { "scope": "project/fern", "alias": "pr/17", "generationId": "gen-11111111-1111-4111-8111-111111111111" },
-      { "scope": "team", "alias": "doc/guide", "generationId": "gen-33333333-3333-4333-8333-333333333333" }
+    "registry": [
+      {
+        "workspace": "ws-acme",
+        "scope": "project/fern",
+        "alias": "pr/shared-17",
+        "sourceType": "pr",
+        "repoId": "gh:1001",
+        "sourceId": "17",
+        "path": null,
+        "sourceRev": null,
+        "priorAlias": null,
+        "created": 1700000001000
+      },
+      {
+        "workspace": "ws-acme",
+        "scope": "project/fern",
+        "alias": "file/live-v1",
+        "sourceType": "file",
+        "repoId": "gh:1001",
+        "sourceId": null,
+        "path": "docs/live-v1.md",
+        "sourceRev": "1111111111111111111111111111111111111111",
+        "priorAlias": null,
+        "created": 1700000002000
+      },
+      {
+        "workspace": "ws-acme",
+        "scope": "project/fern",
+        "alias": "file/live-v2",
+        "sourceType": "file",
+        "repoId": "gh:1001",
+        "sourceId": null,
+        "path": "docs/live-v2.md",
+        "sourceRev": "2222222222222222222222222222222222222222",
+        "priorAlias": "file/live-v1",
+        "created": 1700000003000
+      },
+      {
+        "workspace": "ws-acme",
+        "scope": "project/fern",
+        "alias": "file/dead-v1",
+        "sourceType": "file",
+        "repoId": "gh:1001",
+        "sourceId": null,
+        "path": "docs/dead-v1.md",
+        "sourceRev": "3333333333333333333333333333333333333333",
+        "priorAlias": null,
+        "created": 1700000004000
+      },
+      {
+        "workspace": "ws-acme",
+        "scope": "project/fern",
+        "alias": "file/dead-v2",
+        "sourceType": "file",
+        "repoId": "gh:1001",
+        "sourceId": null,
+        "path": "docs/dead-v2.md",
+        "sourceRev": "4444444444444444444444444444444444444444",
+        "priorAlias": "file/dead-v1",
+        "created": 1700000005000
+      }
+    ],
+    "topicWatermarks": [
+      {
+        "workspace": "ws-acme",
+        "scope": "project/fern",
+        "generationId": "gen-33333333-3333-4333-8333-333333333333",
+        "effectiveEvidenceAlias": "file/live-v2",
+        "lastSourceSeq": 5
+      }
+    ],
+    "lifecycleEvents": [
+      { "workspace": "ws-acme", "scope": "project/fern", "eventId": "evt-dead-only", "payloadHash": "h1" },
+      { "workspace": "ws-acme", "scope": "project/fern", "eventId": "evt-shared", "payloadHash": "h2" }
     ],
     "lifecycleOutcomes": [
-      { "scope": "project/fern", "eventId": "evt-1", "generationId": "gen-11111111-1111-4111-8111-111111111111" },
-      { "scope": "team", "eventId": "evt-2", "generationId": "gen-33333333-3333-4333-8333-333333333333" }
+      { "workspace": "ws-acme", "scope": "project/fern", "eventId": "evt-dead-only", "generationId": "gen-11111111-1111-4111-8111-111111111111", "freshEvidenceAlias": null },
+      { "workspace": "ws-acme", "scope": "project/fern", "eventId": "evt-shared", "generationId": "gen-11111111-1111-4111-8111-111111111111", "freshEvidenceAlias": null },
+      { "workspace": "ws-acme", "scope": "project/fern", "eventId": "evt-shared", "generationId": "gen-33333333-3333-4333-8333-333333333333", "freshEvidenceAlias": "file/live-v2" }
+    ],
+    "evidenceWatermarks": [
+      { "workspace": "ws-acme", "scope": "project/fern", "alias": "pr/shared-17", "affectedKind": "working", "lastSourceSeq": 1 },
+      { "workspace": "ws-acme", "scope": "project/fern", "alias": "file/live-v1", "affectedKind": "procedure", "lastSourceSeq": 2 },
+      { "workspace": "ws-acme", "scope": "project/fern", "alias": "file/live-v2", "affectedKind": "procedure", "lastSourceSeq": 5 },
+      { "workspace": "ws-acme", "scope": "project/fern", "alias": "file/dead-v1", "affectedKind": "procedure", "lastSourceSeq": 3 },
+      { "workspace": "ws-acme", "scope": "project/fern", "alias": "file/dead-v2", "affectedKind": "procedure", "lastSourceSeq": 4 }
     ]
   },
   "recreationAfterRestore": {
@@ -74,7 +154,7 @@
     "revision": 1,
     "status": "current",
     "summary": "Recreated clean replacement decision.",
-    "sourceRef": "pr/clean-99"
+    "sourceRef": "pr/shared-17"
   },
   "ledger": {
     "oldestRetainedSeq": 1,
@@ -101,6 +181,10 @@
     "excludedGenerationIds": [
       "gen-11111111-1111-4111-8111-111111111111"
     ],
+    "survivingAliases": ["file/live-v1", "file/live-v2", "pr/shared-17"],
+    "deletedAliases": ["file/dead-v1", "file/dead-v2"],
+    "survivingEventIds": ["evt-shared"],
+    "deletedEventIds": ["evt-dead-only"],
     "excludedFromSearchHistoryExport": true,
     "nextPurgeAllocatedSeq": 12
   },

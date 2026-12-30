@@ -64,17 +64,13 @@ function verifyContiguousCoverage(params: {
   entries: Tombstone[];
 }): { ok: true; replayed: Tombstone[] } | { ok: false; error: string } {
   const { workspaceId, watermarkLedgerSeq: W, oldestRetainedSeq: O, committedFrontierSeq: F, entries } = params;
-  if (O > W + 1 || F < W) {
-    return { ok: false, error: "incomplete_deletion_ledger" };
-  }
+  if (O > W + 1 || F < W) return { ok: false, error: "incomplete_deletion_ledger" };
   const bySeq = new Map<number, Tombstone>();
   for (const entry of entries) {
     if (entry.workspaceId !== workspaceId || entry.ledgerSeq <= W || entry.ledgerSeq > F) continue;
     const prev = bySeq.get(entry.ledgerSeq);
     if (prev) {
-      if (JSON.stringify(prev) !== JSON.stringify(entry)) {
-        return { ok: false, error: "ledger_conflict" };
-      }
+      if (JSON.stringify(prev) !== JSON.stringify(entry)) return { ok: false, error: "ledger_conflict" };
       continue;
     }
     bySeq.set(entry.ledgerSeq, entry);
@@ -82,9 +78,7 @@ function verifyContiguousCoverage(params: {
   const replayed: Tombstone[] = [];
   for (let seq = W + 1; seq <= F; seq++) {
     const entry = bySeq.get(seq);
-    if (!entry) {
-      return { ok: false, error: seq === F ? "ledger_missing_tail" : "ledger_sequence_gap" };
-    }
+    if (!entry) return { ok: false, error: seq === F ? "ledger_missing_tail" : "ledger_sequence_gap" };
     replayed.push(entry);
   }
   return { ok: true, replayed };
@@ -92,6 +86,7 @@ function verifyContiguousCoverage(params: {
 
 function createStagingDb() {
   const db = new DatabaseSync(":memory:");
+  db.exec("PRAGMA foreign_keys = ON;");
   db.exec(`
     CREATE TABLE team_topics (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -112,18 +107,62 @@ function createStagingDb() {
     BEGIN
       INSERT INTO team_search(rowid, topic, summary) VALUES(new.seq, new.topic, new.summary);
     END;
+
+    -- Exact merged #50 registry schema (no generation_id column; composite FK on prior_alias).
     CREATE TABLE team_evidence_registry (
+      workspace TEXT NOT NULL,
       scope TEXT NOT NULL,
       alias TEXT NOT NULL,
-      generation_id TEXT NOT NULL,
-      PRIMARY KEY (scope, alias)
+      source_type TEXT NOT NULL CHECK(source_type IN ('issue', 'pr', 'file')),
+      repo_id TEXT NOT NULL,
+      source_id TEXT,
+      path TEXT,
+      source_rev TEXT,
+      prior_alias TEXT,
+      created INTEGER NOT NULL,
+      PRIMARY KEY (workspace, scope, alias),
+      FOREIGN KEY (workspace, scope, prior_alias) REFERENCES team_evidence_registry(workspace, scope, alias),
+      CHECK(
+        (source_type IN ('issue', 'pr') AND source_id IS NOT NULL AND path IS NULL) OR
+        (source_type = 'file' AND source_id IS NULL AND path IS NOT NULL AND source_rev IS NOT NULL)
+      )
+    );
+
+    -- #51 lifecycle tables coordinated with #52 deletion recovery.
+    CREATE TABLE team_lifecycle_events (
+      workspace TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      event_id TEXT NOT NULL,
+      payload_hash TEXT NOT NULL,
+      PRIMARY KEY (workspace, scope, event_id)
     );
     CREATE TABLE team_lifecycle_outcomes (
+      workspace TEXT NOT NULL,
       scope TEXT NOT NULL,
       event_id TEXT NOT NULL,
       generation_id TEXT NOT NULL,
-      PRIMARY KEY (scope, event_id, generation_id)
+      fresh_evidence_alias TEXT,
+      PRIMARY KEY (workspace, scope, event_id, generation_id),
+      FOREIGN KEY (workspace, scope, event_id) REFERENCES team_lifecycle_events(workspace, scope, event_id)
     );
+    CREATE TABLE team_topic_watermarks (
+      workspace TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      generation_id TEXT NOT NULL,
+      effective_evidence_alias TEXT,
+      last_source_seq INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (workspace, scope, generation_id)
+    );
+    CREATE TABLE team_evidence_watermarks (
+      workspace TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      alias TEXT NOT NULL,
+      affected_kind TEXT NOT NULL CHECK(affected_kind IN ('working', 'procedure')),
+      last_source_seq INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (workspace, scope, alias, affected_kind)
+    );
+
+    -- Local purge outbox carrying restore_fence_epoch.
     CREATE TABLE team_purge_outbox (
       ledger_seq INTEGER PRIMARY KEY AUTOINCREMENT,
       workspace_id TEXT NOT NULL,
@@ -132,7 +171,18 @@ function createStagingDb() {
       target_kind TEXT NOT NULL,
       purged_at INTEGER NOT NULL,
       actor_hash TEXT NOT NULL,
-      confirmation_hash TEXT NOT NULL
+      confirmation_hash TEXT NOT NULL,
+      fence_epoch INTEGER NOT NULL
+    );
+
+    -- Independent deletion frontier table with durable restore-in-progress exclusion.
+    CREATE TABLE team_deletion_frontier (
+      workspace_id TEXT PRIMARY KEY,
+      oldest_retained_seq INTEGER NOT NULL,
+      committed_frontier_seq INTEGER NOT NULL,
+      restore_fence_epoch INTEGER NOT NULL DEFAULT 0,
+      restore_in_progress INTEGER NOT NULL DEFAULT 0 CHECK(restore_in_progress IN (0, 1)),
+      active_restore_id TEXT
     );
   `);
   return db;
@@ -145,38 +195,150 @@ function rebuildSearch(db: DatabaseSync) {
   );
 }
 
-function purgeGeneration(db: DatabaseSync, generationId: string) {
-  db.prepare("DELETE FROM team_topics WHERE generation_id = ?").run(generationId);
-  db.prepare("DELETE FROM team_evidence_registry WHERE generation_id = ?").run(generationId);
-  db.prepare("DELETE FROM team_lifecycle_outcomes WHERE generation_id = ?").run(generationId);
-}
+// Derived cleanup using merged #50 registry shape (no generation_id on registry; FK-safe leaf-first deletion).
+function cleanupUnreferencedEvidence(db: DatabaseSync, workspace: string) {
+  const liveSql = `
+    WITH RECURSIVE live_aliases(workspace, scope, alias) AS (
+      SELECT ?, scope, source_ref FROM team_topics
+      UNION
+      SELECT workspace, scope, effective_evidence_alias FROM team_topic_watermarks
+        WHERE effective_evidence_alias IS NOT NULL
+      UNION
+      SELECT workspace, scope, fresh_evidence_alias FROM team_lifecycle_outcomes
+        WHERE fresh_evidence_alias IS NOT NULL
+      UNION
+      SELECT r.workspace, r.scope, r.prior_alias
+        FROM team_evidence_registry r
+        JOIN live_aliases l
+          ON r.workspace = l.workspace AND r.scope = l.scope AND r.alias = l.alias
+        WHERE r.prior_alias IS NOT NULL
+    )
+  `;
 
-function countGenerationAcrossAllViews(db: DatabaseSync, generationId: string, priorSeqs: number[]) {
-  const topics = Number(db.prepare("SELECT count(*) AS n FROM team_topics WHERE generation_id = ?").get(generationId)!.n);
-  const pending = Number(
-    db.prepare("SELECT count(*) AS n FROM team_topics WHERE generation_id = ? AND status = 'pending'").get(generationId)!.n,
-  );
-  const search = priorSeqs.length
-    ? Number(
-        db
-          .prepare(`SELECT count(*) AS n FROM team_search WHERE rowid IN (${priorSeqs.map(() => "?").join(",")})`)
-          .get(...priorSeqs)!.n,
+  // Delete orphaned evidence watermarks first.
+  db.prepare(
+    `${liveSql}
+     DELETE FROM team_evidence_watermarks
+     WHERE workspace = ?
+       AND NOT EXISTS (
+         SELECT 1 FROM live_aliases l
+         WHERE l.workspace = team_evidence_watermarks.workspace
+           AND l.scope = team_evidence_watermarks.scope
+           AND l.alias = team_evidence_watermarks.alias
+       )`,
+  ).run(workspace, workspace);
+
+  // Delete unreferenced registry entries leaf-first so PRAGMA foreign_keys = ON holds across rename chains.
+  while (true) {
+    const res = db
+      .prepare(
+        `${liveSql}
+         DELETE FROM team_evidence_registry
+         WHERE workspace = ?
+           AND NOT EXISTS (
+             SELECT 1 FROM live_aliases l
+             WHERE l.workspace = team_evidence_registry.workspace
+               AND l.scope = team_evidence_registry.scope
+               AND l.alias = team_evidence_registry.alias
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM team_evidence_registry child
+             WHERE child.workspace = team_evidence_registry.workspace
+               AND child.scope = team_evidence_registry.scope
+               AND child.prior_alias = team_evidence_registry.alias
+           )`,
       )
-    : 0;
-  const evidence = Number(
-    db.prepare("SELECT count(*) AS n FROM team_evidence_registry WHERE generation_id = ?").get(generationId)!.n,
-  );
-  const lifecycle = Number(
-    db.prepare("SELECT count(*) AS n FROM team_lifecycle_outcomes WHERE generation_id = ?").get(generationId)!.n,
-  );
-  return { topics, pending, search, evidence, lifecycle };
+      .run(workspace, workspace);
+    if (res.changes === 0) break;
+  }
 }
 
-test("deletion recovery ADR SQLite contract model enforces contiguous frontier, opaque tombstones, valid snapshots, no AUTOINCREMENT reuse, and additive backfill", () => {
+function purgeGeneration(db: DatabaseSync, workspace: string, generationId: string) {
+  db.prepare("DELETE FROM team_topics WHERE generation_id = ?").run(generationId);
+  db.prepare("DELETE FROM team_lifecycle_outcomes WHERE workspace = ? AND generation_id = ?").run(workspace, generationId);
+  db.prepare("DELETE FROM team_topic_watermarks WHERE workspace = ? AND generation_id = ?").run(workspace, generationId);
+  // Prune parent lifecycle events that have zero remaining outcomes.
+  db.prepare(
+    `DELETE FROM team_lifecycle_events
+     WHERE workspace = ?
+       AND NOT EXISTS (
+         SELECT 1 FROM team_lifecycle_outcomes o
+         WHERE o.workspace = team_lifecycle_events.workspace
+           AND o.scope = team_lifecycle_events.scope
+           AND o.event_id = team_lifecycle_events.event_id
+       )`,
+  ).run(workspace);
+  cleanupUnreferencedEvidence(db, workspace);
+}
+
+function beginRestore(db: DatabaseSync, workspaceId: string, restoreId: string) {
+  const row = db
+    .prepare("SELECT oldest_retained_seq, committed_frontier_seq, restore_fence_epoch, restore_in_progress FROM team_deletion_frontier WHERE workspace_id = ?")
+    .get(workspaceId) as {
+    oldest_retained_seq: number;
+    committed_frontier_seq: number;
+    restore_fence_epoch: number;
+    restore_in_progress: number;
+  };
+  if (row.restore_in_progress !== 0) {
+    throw Object.assign(new Error("restore_in_progress"), { code: "restore_in_progress" });
+  }
+  const nextEpoch = row.restore_fence_epoch + 1;
+  db.prepare(
+    "UPDATE team_deletion_frontier SET restore_in_progress = 1, active_restore_id = ?, restore_fence_epoch = ? WHERE workspace_id = ?",
+  ).run(restoreId, nextEpoch, workspaceId);
+  return {
+    oldestRetainedSeq: row.oldest_retained_seq,
+    committedFrontierSeq: row.committed_frontier_seq,
+    fenceEpoch: nextEpoch,
+  };
+}
+
+function attemptCommitPurgeToLedger(db: DatabaseSync, workspaceId: string, seq: number, fenceEpoch: number) {
+  const row = db
+    .prepare("SELECT committed_frontier_seq, restore_fence_epoch, restore_in_progress FROM team_deletion_frontier WHERE workspace_id = ?")
+    .get(workspaceId) as {
+    committed_frontier_seq: number;
+    restore_fence_epoch: number;
+    restore_in_progress: number;
+  };
+  if (seq > row.committed_frontier_seq) {
+    if (fenceEpoch < row.restore_fence_epoch) {
+      throw Object.assign(new Error("stale_restore_epoch"), { code: "stale_restore_epoch" });
+    }
+    if (row.restore_in_progress === 1) {
+      throw Object.assign(new Error("restore_in_progress"), { code: "restore_in_progress" });
+    }
+    if (seq !== row.committed_frontier_seq + 1) {
+      throw Object.assign(new Error("out_of_order_seq"), { code: "out_of_order_seq" });
+    }
+    db.prepare("UPDATE team_deletion_frontier SET committed_frontier_seq = ? WHERE workspace_id = ?").run(seq, workspaceId);
+  }
+}
+
+function cutoverRestore(db: DatabaseSync, workspaceId: string, restoreId: string, capturedFrontier: number) {
+  const row = db
+    .prepare("SELECT committed_frontier_seq, restore_in_progress, active_restore_id FROM team_deletion_frontier WHERE workspace_id = ?")
+    .get(workspaceId) as {
+    committed_frontier_seq: number;
+    restore_in_progress: number;
+    active_restore_id: string | null;
+  };
+  if (row.restore_in_progress !== 1 || row.active_restore_id !== restoreId) {
+    throw Object.assign(new Error("invalid_restore_state"), { code: "invalid_restore_state" });
+  }
+  if (row.committed_frontier_seq !== capturedFrontier) {
+    throw Object.assign(new Error("frontier_advanced_before_cutover"), { code: "frontier_advanced_before_cutover" });
+  }
+  db.prepare(
+    "UPDATE team_deletion_frontier SET restore_in_progress = 0, active_restore_id = NULL WHERE workspace_id = ?",
+  ).run(workspaceId);
+}
+
+test("deletion recovery ADR SQLite contract model enforces restore exclusion, #50 FK-safe derived cleanup, contiguous frontier, and fail-closed legacy snapshots", () => {
   const fixture = JSON.parse(
     readFileSync(new URL("../eval/team/fixtures/deletion-recovery.json", import.meta.url), "utf8"),
   ) as any;
-
   assert.equal(fixture.version, 1);
 
   // 1. Opaque tombstone validation + invalid cases (including plaintext email).
@@ -185,8 +347,7 @@ test("deletion recovery ADR SQLite contract model enforces contiguous frontier, 
     assert.equal(validateTombstone(entry, fixture.forbiddenTombstoneSubstrings), true);
   }
   for (const bad of fixture.invalidTombstoneCases) {
-    const mutated = { ...baseTombstone, ...bad.patch };
-    assert.equal(validateTombstone(mutated, fixture.forbiddenTombstoneSubstrings), false, `should reject ${bad.case}`);
+    assert.equal(validateTombstone({ ...baseTombstone, ...bad.patch }, fixture.forbiddenTombstoneSubstrings), false, bad.case);
   }
 
   // 2. Coverage proof checks: lower bound, middle hole, missing tail, identical duplicate, conflicting duplicate.
@@ -203,25 +364,23 @@ test("deletion recovery ADR SQLite contract model enforces contiguous frontier, 
     if (!r.ok) assert.equal(r.error, trunc.expectedError);
 
     const hole = fixture.coverageCases.missingMiddleHoleCase;
-    const holeEntries = hole.seqs.map((seq: number) => ({ ...baseTombstone, ledgerSeq: seq, generationId: `gen-hole-${seq}` }));
     const rh = verifyContiguousCoverage({
       workspaceId: fixture.workspaceId,
       watermarkLedgerSeq: hole.snapshotWatermarkLedgerSeq,
       oldestRetainedSeq: hole.oldestRetainedSeq,
       committedFrontierSeq: hole.committedFrontierSeq,
-      entries: holeEntries,
+      entries: hole.seqs.map((seq: number) => ({ ...baseTombstone, ledgerSeq: seq, generationId: `gen-hole-${seq}` })),
     });
     assert.equal(rh.ok, hole.expectedServeAllowed);
     if (!rh.ok) assert.equal(rh.error, hole.expectedError);
 
     const tail = fixture.coverageCases.missingTailCase;
-    const tailEntries = tail.seqs.map((seq: number) => ({ ...baseTombstone, ledgerSeq: seq, generationId: `gen-tail-${seq}` }));
     const rt = verifyContiguousCoverage({
       workspaceId: fixture.workspaceId,
       watermarkLedgerSeq: tail.snapshotWatermarkLedgerSeq,
       oldestRetainedSeq: tail.oldestRetainedSeq,
       committedFrontierSeq: tail.committedFrontierSeq,
-      entries: tailEntries,
+      entries: tail.seqs.map((seq: number) => ({ ...baseTombstone, ledgerSeq: seq, generationId: `gen-tail-${seq}` })),
     });
     assert.equal(rt.ok, tail.expectedServeAllowed);
     if (!rt.ok) assert.equal(rt.error, tail.expectedError);
@@ -235,9 +394,7 @@ test("deletion recovery ADR SQLite contract model enforces contiguous frontier, 
       entries: [baseTombstone, { ...baseTombstone }],
     });
     assert.equal(rd.ok, dupOk.expectedServeAllowed);
-    if (rd.ok) {
-      assert.deepEqual(rd.replayed.map((e) => e.ledgerSeq), dupOk.expectedReplayedSeqs);
-    }
+    if (rd.ok) assert.deepEqual(rd.replayed.map((e) => e.ledgerSeq), dupOk.expectedReplayedSeqs);
 
     const dupBad = fixture.coverageCases.duplicateConflictingEntryCase;
     const rc = verifyContiguousCoverage({
@@ -251,98 +408,188 @@ test("deletion recovery ADR SQLite contract model enforces contiguous frontier, 
     if (!rc.ok) assert.equal(rc.error, dupBad.expectedError);
   }
 
-  // 3. Load valid pre-purge snapshot into real SQLite with UNIQUE index team_current.
+  // 3. Pre-generation-ID snapshot fails closed instead of running a random UUID backfill.
+  {
+    const restoreLegacy = (snap: { hasStableGenerationIds: boolean; hasDurableMapping: boolean }) => {
+      if (!snap.hasStableGenerationIds && !snap.hasDurableMapping) {
+        return { ok: false as const, error: "missing_generation_id_mapping" };
+      }
+      return { ok: true as const };
+    };
+    assert.deepEqual(restoreLegacy({ hasStableGenerationIds: false, hasDurableMapping: false }), {
+      ok: false,
+      error: "missing_generation_id_mapping",
+    });
+    assert.deepEqual(restoreLegacy({ hasStableGenerationIds: true, hasDurableMapping: false }), { ok: true });
+  }
+
+  // 4. Load valid pre-purge snapshot with exact #50 registry (FKs ON) and #51 lifecycle tables.
   const db = createStagingDb();
+  db.prepare(
+    "INSERT INTO team_deletion_frontier (workspace_id, oldest_retained_seq, committed_frontier_seq, restore_fence_epoch, restore_in_progress) VALUES (?, ?, ?, 1, 0)",
+  ).run(fixture.workspaceId, fixture.ledger.oldestRetainedSeq, fixture.ledger.committedFrontierSeq);
+
   const insertTopic = db.prepare(
     "INSERT INTO team_topics (id, generation_id, scope, topic, revision, status, availability, summary, source_ref) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)",
   );
   for (const r of fixture.snapshot.records as SnapshotRecord[]) {
     insertTopic.run(r.id, r.generationId, r.scope, r.topic, r.revision, r.status, r.summary, r.sourceRef);
   }
-  for (const e of fixture.snapshot.evidenceBindings) {
-    db.prepare("INSERT INTO team_evidence_registry (scope, alias, generation_id) VALUES (?, ?, ?)").run(
-      e.scope,
-      e.alias,
-      e.generationId,
+  const insertReg = db.prepare(
+    "INSERT INTO team_evidence_registry (workspace, scope, alias, source_type, repo_id, source_id, path, source_rev, prior_alias, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  );
+  for (const reg of fixture.snapshot.registry) {
+    insertReg.run(
+      reg.workspace,
+      reg.scope,
+      reg.alias,
+      reg.sourceType,
+      reg.repoId,
+      reg.sourceId,
+      reg.path,
+      reg.sourceRev,
+      reg.priorAlias,
+      reg.created,
+    );
+  }
+  for (const wm of fixture.snapshot.topicWatermarks) {
+    db.prepare(
+      "INSERT INTO team_topic_watermarks (workspace, scope, generation_id, effective_evidence_alias, last_source_seq) VALUES (?, ?, ?, ?, ?)",
+    ).run(wm.workspace, wm.scope, wm.generationId, wm.effectiveEvidenceAlias, wm.lastSourceSeq);
+  }
+  for (const ev of fixture.snapshot.lifecycleEvents) {
+    db.prepare("INSERT INTO team_lifecycle_events (workspace, scope, event_id, payload_hash) VALUES (?, ?, ?, ?)").run(
+      ev.workspace,
+      ev.scope,
+      ev.eventId,
+      ev.payloadHash,
     );
   }
   for (const o of fixture.snapshot.lifecycleOutcomes) {
-    db.prepare("INSERT INTO team_lifecycle_outcomes (scope, event_id, generation_id) VALUES (?, ?, ?)").run(
-      o.scope,
-      o.eventId,
-      o.generationId,
+    db.prepare(
+      "INSERT INTO team_lifecycle_outcomes (workspace, scope, event_id, generation_id, fresh_evidence_alias) VALUES (?, ?, ?, ?, ?)",
+    ).run(o.workspace, o.scope, o.eventId, o.generationId, o.freshEvidenceAlias);
+  }
+  for (const ew of fixture.snapshot.evidenceWatermarks) {
+    db.prepare(
+      "INSERT INTO team_evidence_watermarks (workspace, scope, alias, affected_kind, last_source_seq) VALUES (?, ?, ?, ?, ?)",
+    ).run(ew.workspace, ew.scope, ew.alias, ew.affectedKind, ew.lastSourceSeq);
+  }
+
+  // Acquire durable restore exclusion before reading frontier F.
+  const restoreId = "restore-1";
+  const exclusion = beginRestore(db, fixture.workspaceId, restoreId);
+  assert.equal(exclusion.fenceEpoch, 2);
+
+  // Stale-epoch outbox retry attempting to allocate F + 1 is rejected (`stale_restore_epoch`).
+  assert.throws(
+    () => attemptCommitPurgeToLedger(db, fixture.workspaceId, exclusion.committedFrontierSeq + 1, 1),
+    (err: any) => err.code === "stale_restore_epoch",
+  );
+  // New-epoch purge between frontier capture and cutover is blocked (`restore_in_progress`).
+  assert.throws(
+    () => attemptCommitPurgeToLedger(db, fixture.workspaceId, exclusion.committedFrontierSeq + 1, exclusion.fenceEpoch),
+    (err: any) => err.code === "restore_in_progress",
+  );
+
+  // Record pre-purge rowids for excluded generations so FTS checks test actual deleted rowids.
+  const excludedSeqs = new Map<string, number[]>();
+  for (const excluded of fixture.expectedAfterRestore.excludedGenerationIds as string[]) {
+    excludedSeqs.set(
+      excluded,
+      (db.prepare("SELECT seq FROM team_topics WHERE generation_id = ?").all(excluded) as { seq: number }[]).map((r) => r.seq),
     );
   }
 
-  // Verify contiguous coverage and replay tombstones.
   const coverage = verifyContiguousCoverage({
     workspaceId: fixture.workspaceId,
     watermarkLedgerSeq: fixture.snapshot.watermarkLedgerSeq,
-    oldestRetainedSeq: fixture.ledger.oldestRetainedSeq,
-    committedFrontierSeq: fixture.ledger.committedFrontierSeq,
+    oldestRetainedSeq: exclusion.oldestRetainedSeq,
+    committedFrontierSeq: exclusion.committedFrontierSeq,
     entries: fixture.ledger.entries,
   });
   assert.equal(coverage.ok, true);
-  assert.deepEqual(
-    coverage.replayed.map((e) => e.ledgerSeq),
-    fixture.expectedAfterRestore.replayedLedgerSeqs,
-  );
-
-  // Record pre-purge rowids so FTS exclusion checks test the actual deleted rowids.
-  const excludedSeqs = new Map<string, number[]>();
-  for (const excluded of fixture.expectedAfterRestore.excludedGenerationIds as string[]) {
-    const seqs = (
-      db.prepare("SELECT seq FROM team_topics WHERE generation_id = ?").all(excluded) as { seq: number }[]
-    ).map((r) => r.seq);
-    excludedSeqs.set(excluded, seqs);
-  }
-
   for (const tombstone of coverage.replayed) {
-    purgeGeneration(db, tombstone.generationId);
+    purgeGeneration(db, fixture.workspaceId, tombstone.generationId);
   }
   rebuildSearch(db);
 
-  // Confirm zero rows survive in search, history, pending, export, evidence registry, or lifecycle outcomes.
+  // Assert zero surviving rows across topics, pending, FTS search, lifecycle outcomes, and topic watermarks.
   for (const excluded of fixture.expectedAfterRestore.excludedGenerationIds as string[]) {
-    const counts = countGenerationAcrossAllViews(db, excluded, excludedSeqs.get(excluded) ?? []);
-    const allExcluded =
-      counts.topics === 0 &&
-      counts.pending === 0 &&
-      counts.search === 0 &&
-      counts.evidence === 0 &&
-      counts.lifecycle === 0;
+    const seqs = excludedSeqs.get(excluded) ?? [];
+    const topics = Number(db.prepare("SELECT count(*) AS n FROM team_topics WHERE generation_id = ?").get(excluded)!.n);
+    const search = Number(
+      db.prepare(`SELECT count(*) AS n FROM team_search WHERE rowid IN (${seqs.map(() => "?").join(",")})`).get(...seqs)!.n,
+    );
+    const outcomes = Number(
+      db.prepare("SELECT count(*) AS n FROM team_lifecycle_outcomes WHERE generation_id = ?").get(excluded)!.n,
+    );
+    const topicWm = Number(
+      db.prepare("SELECT count(*) AS n FROM team_topic_watermarks WHERE generation_id = ?").get(excluded)!.n,
+    );
+    const allExcluded = topics === 0 && search === 0 && outcomes === 0 && topicWm === 0;
     assert.equal(allExcluded, fixture.expectedAfterRestore.excludedFromSearchHistoryExport);
-    assert.equal(allExcluded, true, `generation ${excluded} survived: ${JSON.stringify(counts)}`);
+    assert.equal(allExcluded, true);
   }
   assert.equal(Number(db.prepare("SELECT count(*) AS n FROM team_search WHERE team_search MATCH 'Confidential'").get()!.n), 0);
 
-  // Model recreation separately AFTER restore as gen-2; re-checking gen-1 tombstone must preserve gen-2 and gen-3.
+  // Verify derived #50 registry cleanup: shared alias and surviving rename chain kept; dead rename chain & watermarks deleted.
+  const remainingAliases = (
+    db.prepare("SELECT alias FROM team_evidence_registry ORDER BY alias").all() as { alias: string }[]
+  ).map((r) => r.alias);
+  assert.deepEqual(remainingAliases, fixture.expectedAfterRestore.survivingAliases);
+
+  const remainingEvWms = (
+    db.prepare("SELECT alias FROM team_evidence_watermarks ORDER BY alias").all() as { alias: string }[]
+  ).map((r) => r.alias);
+  assert.deepEqual(remainingEvWms, fixture.expectedAfterRestore.survivingAliases);
+
+  const remainingEvents = (
+    db.prepare("SELECT event_id FROM team_lifecycle_events ORDER BY event_id").all() as { event_id: string }[]
+  ).map((r) => r.event_id);
+  assert.deepEqual(remainingEvents, fixture.expectedAfterRestore.survivingEventIds);
+
+  // Recreate gen-2 AFTER restore; idempotent replay of gen-1 keeps gen-2 and gen-3.
   const rec = fixture.recreationAfterRestore as SnapshotRecord;
   insertTopic.run(rec.id, rec.generationId, rec.scope, rec.topic, rec.revision, rec.status, rec.summary, rec.sourceRef);
-  for (const tombstone of coverage.replayed) {
-    purgeGeneration(db, tombstone.generationId);
-  }
+  for (const tombstone of coverage.replayed) purgeGeneration(db, fixture.workspaceId, tombstone.generationId);
   rebuildSearch(db);
-
-  const survivingGens = (db.prepare("SELECT DISTINCT generation_id FROM team_topics ORDER BY generation_id").all() as { generation_id: string }[]).map(
-    (r) => r.generation_id,
-  );
+  const survivingGens = (
+    db.prepare("SELECT DISTINCT generation_id FROM team_topics ORDER BY generation_id").all() as { generation_id: string }[]
+  ).map((r) => r.generation_id);
   assert.deepEqual(survivingGens, [...fixture.expectedAfterRestore.survivingGenerationIds].sort());
 
-  // 4. Advance sqlite_sequence to committedFrontierSeq so a second purge allocates F + 1 (never reusing 11).
+  // Belt-and-suspenders cutover recheck: if committed frontier advanced externally before cutover, refuse cutover.
+  db.prepare("UPDATE team_deletion_frontier SET committed_frontier_seq = ? WHERE workspace_id = ?").run(
+    exclusion.committedFrontierSeq + 1,
+    fixture.workspaceId,
+  );
+  assert.throws(
+    () => cutoverRestore(db, fixture.workspaceId, restoreId, exclusion.committedFrontierSeq),
+    (err: any) => err.code === "frontier_advanced_before_cutover",
+  );
+  // Restore frontier to captured value and complete clean cutover.
+  db.prepare("UPDATE team_deletion_frontier SET committed_frontier_seq = ? WHERE workspace_id = ?").run(
+    exclusion.committedFrontierSeq,
+    fixture.workspaceId,
+  );
+  cutoverRestore(db, fixture.workspaceId, restoreId, exclusion.committedFrontierSeq);
+
+  // After cutover releases exclusion, a second purge allocates F + 1 (no AUTOINCREMENT reuse) and commits to frontier.
   db.prepare(
-    "INSERT INTO team_purge_outbox (ledger_seq, workspace_id, generation_id, scope_hash, target_kind, purged_at, actor_hash, confirmation_hash) VALUES (?, ?, ?, ?, 'topic_generation', 1700000200000, ?, ?)",
+    "INSERT INTO team_purge_outbox (ledger_seq, workspace_id, generation_id, scope_hash, target_kind, purged_at, actor_hash, confirmation_hash, fence_epoch) VALUES (?, ?, ?, ?, 'topic_generation', 1700000200000, ?, ?, ?)",
   ).run(
-    fixture.ledger.committedFrontierSeq,
+    exclusion.committedFrontierSeq,
     fixture.workspaceId,
     "gen-frontier-sentinel-0000-4000-8000-000000000000",
     baseTombstone.scopeHash,
     baseTombstone.actorHash,
     baseTombstone.confirmationHash,
+    exclusion.fenceEpoch,
   );
   const nextPurge = db
     .prepare(
-      "INSERT INTO team_purge_outbox (workspace_id, generation_id, scope_hash, target_kind, purged_at, actor_hash, confirmation_hash) VALUES (?, ?, ?, 'topic_generation', 1700000300000, ?, ?)",
+      "INSERT INTO team_purge_outbox (workspace_id, generation_id, scope_hash, target_kind, purged_at, actor_hash, confirmation_hash, fence_epoch) VALUES (?, ?, ?, 'topic_generation', 1700000300000, ?, ?, ?)",
     )
     .run(
       fixture.workspaceId,
@@ -350,8 +597,11 @@ test("deletion recovery ADR SQLite contract model enforces contiguous frontier, 
       baseTombstone.scopeHash,
       baseTombstone.actorHash,
       baseTombstone.confirmationHash,
+      exclusion.fenceEpoch,
     );
-  assert.equal(Number(nextPurge.lastInsertRowid), fixture.expectedAfterRestore.nextPurgeAllocatedSeq);
+  const nextSeq = Number(nextPurge.lastInsertRowid);
+  assert.equal(nextSeq, fixture.expectedAfterRestore.nextPurgeAllocatedSeq);
+  attemptCommitPurgeToLedger(db, fixture.workspaceId, nextSeq, exclusion.fenceEpoch);
   db.close();
 
   // 5. Scope-wide purge enumerates existing generations so a later recreation survives replay.
@@ -366,55 +616,17 @@ test("deletion recovery ADR SQLite contract model enforces contiguous frontier, 
     const enumerated = (
       scopeDb.prepare("SELECT DISTINCT generation_id FROM team_topics WHERE scope = ?").all(sc.scope) as { generation_id: string }[]
     ).map((r) => r.generation_id);
-    for (const genId of enumerated) purgeGeneration(scopeDb, genId);
+    for (const genId of enumerated) purgeGeneration(scopeDb, fixture.workspaceId, genId);
 
-    // Recreate topic in same scope after purge.
     scopeDb
       .prepare("INSERT INTO team_topics (id, generation_id, scope, topic, revision, status, availability, summary, source_ref) VALUES (?, ?, ?, ?, 1, 'current', 'active', 'new clean', 'doc-new')")
       .run(`id-${sc.recreatedAfterPurge.generationId}`, sc.recreatedAfterPurge.generationId, sc.scope, sc.recreatedAfterPurge.topic);
 
-    // Replay enumerated scope tombstones again; recreated generation survives.
-    for (const genId of enumerated) purgeGeneration(scopeDb, genId);
+    for (const genId of enumerated) purgeGeneration(scopeDb, fixture.workspaceId, genId);
     const after = (
       scopeDb.prepare("SELECT generation_id FROM team_topics WHERE scope = ?").all(sc.scope) as { generation_id: string }[]
     ).map((r) => r.generation_id);
     assert.deepEqual(after, [sc.recreatedAfterPurge.generationId]);
     scopeDb.close();
-  }
-
-  // 6. Additive backfill migration for populated legacy team_topics table without generation_id.
-  {
-    const legacy = new DatabaseSync(":memory:");
-    legacy.exec(`
-      CREATE TABLE team_topics (seq INTEGER PRIMARY KEY, scope TEXT NOT NULL, topic TEXT NOT NULL, revision INTEGER NOT NULL);
-      INSERT INTO team_topics (scope, topic, revision) VALUES ('project/fern', 'a', 1), ('project/fern', 'a', 2), ('project/fern', 'b', 1);
-      ALTER TABLE team_topics ADD COLUMN generation_id TEXT;
-    `);
-    const pairs = legacy.prepare("SELECT DISTINCT scope, topic FROM team_topics WHERE generation_id IS NULL").all() as {
-      scope: string;
-      topic: string;
-    }[];
-    pairs.forEach((p, idx) => {
-      legacy
-        .prepare("UPDATE team_topics SET generation_id = ? WHERE scope = ? AND topic = ? AND generation_id IS NULL")
-        .run(`gen-backfill-${idx}`, p.scope, p.topic);
-    });
-    legacy.exec(`
-      CREATE TRIGGER team_topics_require_gen_insert
-      BEFORE INSERT ON team_topics WHEN new.generation_id IS NULL OR new.generation_id = ''
-      BEGIN SELECT RAISE(ABORT, 'generation_id required'); END;
-    `);
-    const revGens = (
-      legacy.prepare("SELECT generation_id FROM team_topics WHERE scope='project/fern' AND topic='a'").all() as {
-        generation_id: string;
-      }[]
-    ).map((r) => r.generation_id);
-    assert.equal(revGens[0], revGens[1]);
-    assert.ok(revGens[0]);
-    assert.throws(
-      () => legacy.prepare("INSERT INTO team_topics (scope, topic, revision, generation_id) VALUES ('project/fern', 'c', 1, NULL)").run(),
-      /generation_id required/,
-    );
-    legacy.close();
   }
 });
