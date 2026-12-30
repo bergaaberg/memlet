@@ -18,6 +18,7 @@ import {
 import { sha256Hex } from "../src/team/hash.ts";
 import {
   applyTrackerEvent,
+  recordEvidenceObservation,
   registerEvidence,
   type LifecycleLogEntry,
   type TrackerEvent,
@@ -66,7 +67,6 @@ function proposeAndApprove(
     ref: string;
     request: string;
     base?: number;
-    observedSourceSeq?: number;
   },
 ) {
   const w = team(db, writer, fullPolicy);
@@ -79,7 +79,6 @@ function proposeAndApprove(
     source: { scope: input.scope, ref: input.ref },
     base: input.base ?? 0,
     request: input.request,
-    ...(input.observedSourceSeq !== undefined ? { observedSourceSeq: input.observedSourceSeq } : {}),
   });
   return r.review({
     scope: input.scope,
@@ -671,6 +670,7 @@ test("approval freshness guard handles base=1 and base=0 races without blocking 
         sourceType: "pr",
         repoId: "gh:1001",
         sourceId: "77",
+        observedSourceSeq: 1,
       });
       if (base === 1) {
         proposeAndApprove(db, {
@@ -680,7 +680,6 @@ test("approval freshness guard handles base=1 and base=0 races without blocking 
           summary: "Initial working state.",
           ref: "pr/race",
           request: "r0",
-          observedSourceSeq: 1,
         });
       }
       const w = team(db, writer, fullPolicy);
@@ -693,7 +692,6 @@ test("approval freshness guard handles base=1 and base=0 races without blocking 
         source: { scope: FERN, ref: "pr/race" },
         base,
         request: "r-pending",
-        observedSourceSeq: 1,
       });
       const pendingDecision = w.propose({
         scope: FERN,
@@ -703,7 +701,6 @@ test("approval freshness guard handles base=1 and base=0 races without blocking 
         source: { scope: FERN, ref: "pr/race" },
         base: 0,
         request: "d-pending",
-        observedSourceSeq: 1,
       });
 
       const invalidate = () =>
@@ -748,4 +745,376 @@ test("approval freshness guard handles base=1 and base=0 races without blocking 
       db.close();
     }
   }
+});
+
+test("first approval persists initial topic watermark so late merge is stale after restart and rebuild (finding 1)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "memlet-f1-"));
+  const file = join(dir, "team.sqlite");
+  try {
+    let db = new DatabaseSync(file);
+    migrateTeam(db);
+    registerEvidence(db, {
+      workspace: WORKSPACE,
+      scope: FERN,
+      alias: "pr/late-15",
+      sourceType: "pr",
+      repoId: "gh:1001",
+      sourceId: "15",
+      observedSourceSeq: 20,
+    });
+    const approved = proposeAndApprove(db, {
+      scope: FERN,
+      topic: "work/late-merge",
+      kind: "working",
+      summary: "Observed after sequence twenty.",
+      ref: "pr/late-15",
+      request: "lm-1",
+    });
+    assert.equal(approved.availability, "active");
+
+    const wmRow = db
+      .prepare(
+        "SELECT workspace, last_source_seq, effective_evidence_alias, effective_evidence_revision FROM team_topic_watermarks WHERE scope=?",
+      )
+      .get(FERN) as {
+      workspace: string;
+      last_source_seq: number;
+      effective_evidence_alias: string;
+      effective_evidence_revision: number;
+    };
+    assert.equal(wmRow.workspace, WORKSPACE);
+    assert.equal(wmRow.last_source_seq, 20);
+    assert.equal(wmRow.effective_evidence_alias, "pr/late-15");
+    assert.equal(wmRow.effective_evidence_revision, 1);
+    db.close();
+
+    // Reopen SQLite file to simulate restart, then deliver a stale merge at sequence 15.
+    db = new DatabaseSync(file);
+    const late = applyTrackerEvent(db, bot, autoPolicy, {
+      workspace: WORKSPACE,
+      scope: FERN,
+      eventId: "evt-late-15",
+      eventType: "pr_merged",
+      source: { sourceType: "pr", repoId: "gh:1001", sourceId: "15" },
+      ordering: { mode: "source_seq", sequence: 15 },
+      observedAt: 5000,
+    });
+    assert.equal(late.outcomes[0]?.outcome, "stale");
+    rebuildTeamIndex(db);
+    const reader = team(db, writer, fullPolicy);
+    assert.equal(reader.get({ scope: FERN, topic: "work/late-merge" }).availability, "active");
+    assert.equal(reader.search({ scopes: [FERN], query: "twenty" }).results.length, 1);
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("public Draft rejects untrusted observedSourceSeq and recordEvidenceObservation enforces automate and monotonicity (finding 2)", () => {
+  const db = setupDb();
+  registerEvidence(db, {
+    workspace: WORKSPACE,
+    scope: FERN,
+    alias: "pr/spoof",
+    sourceType: "pr",
+    repoId: "gh:1001",
+    sourceId: "88",
+  });
+  const w = team(db, writer, fullPolicy);
+  const r = team(db, reviewer, fullPolicy);
+
+  // Untrusted caller-supplied observedSourceSeq must be rejected by shape validation.
+  assert.throws(
+    () =>
+      w.propose({
+        scope: FERN,
+        topic: "work/spoof",
+        kind: "working",
+        summary: "Attempt to spoof observation sequence.",
+        source: { scope: FERN, ref: "pr/spoof" },
+        base: 0,
+        request: "spoof-1",
+        observedSourceSeq: 9999,
+      } as Parameters<typeof w.propose>[0]),
+    hasError("invalid"),
+  );
+
+  // recordEvidenceObservation fails closed without automate right and for unregistered aliases.
+  assert.throws(
+    () =>
+      recordEvidenceObservation(db, reviewer, humanPolicy, {
+        workspace: WORKSPACE,
+        scope: FERN,
+        alias: "pr/spoof",
+        affectedKind: "working",
+        sourceSeq: 5,
+      }),
+    hasError("missing"),
+  );
+  assert.throws(
+    () =>
+      recordEvidenceObservation(db, bot, autoPolicy, {
+        workspace: WORKSPACE,
+        scope: FERN,
+        alias: "pr/missing",
+        affectedKind: "working",
+        sourceSeq: 5,
+      }),
+    hasError("invalid"),
+  );
+
+  // Trusted observation at 5 is captured at submission; merge at 15 blocks approval.
+  const obs5 = recordEvidenceObservation(db, bot, autoPolicy, {
+    workspace: WORKSPACE,
+    scope: FERN,
+    alias: "pr/spoof",
+    affectedKind: "working",
+    sourceSeq: 5,
+  });
+  assert.equal(obs5.lastSourceSeq, 5);
+  assert.equal(obs5.lastEventType, "observed");
+
+  const draft = w.propose({
+    scope: FERN,
+    topic: "work/spoof",
+    kind: "working",
+    summary: "Working claim observed at sequence five.",
+    source: { scope: FERN, ref: "pr/spoof" },
+    base: 0,
+    request: "obs-5",
+  });
+
+  applyTrackerEvent(db, bot, autoPolicy, {
+    workspace: WORKSPACE,
+    scope: FERN,
+    eventId: "evt-spoof-15",
+    eventType: "pr_merged",
+    source: { sourceType: "pr", repoId: "gh:1001", sourceId: "88" },
+    ordering: { mode: "source_seq", sequence: 15 },
+    observedAt: 6000,
+  });
+
+  // Observation after a closing event must not overwrite pr_merged.
+  const afterClose = recordEvidenceObservation(db, bot, autoPolicy, {
+    workspace: WORKSPACE,
+    scope: FERN,
+    alias: "pr/spoof",
+    affectedKind: "working",
+    sourceSeq: 99,
+  });
+  assert.equal(afterClose.lastEventType, "pr_merged");
+  assert.equal(afterClose.lastSourceSeq, 15);
+
+  assert.throws(
+    () => r.review({ scope: FERN, id: draft.id, base: 0, action: "approve", reason: "try approve" }),
+    hasError("conflict"),
+  );
+  db.close();
+});
+
+test("resubmission at base=1 on tracker-withheld revision conflicts after merge and after reopen (finding 3)", () => {
+  const db = setupDb();
+  registerEvidence(db, {
+    workspace: WORKSPACE,
+    scope: FERN,
+    alias: "pr/withheld",
+    sourceType: "pr",
+    repoId: "gh:1001",
+    sourceId: "51",
+    observedSourceSeq: 1,
+  });
+  proposeAndApprove(db, {
+    scope: FERN,
+    topic: "work/withheld",
+    kind: "working",
+    summary: "Initial working claim.",
+    ref: "pr/withheld",
+    request: "w1",
+  });
+  applyTrackerEvent(db, bot, autoPolicy, {
+    workspace: WORKSPACE,
+    scope: FERN,
+    eventId: "evt-wh-15",
+    eventType: "pr_merged",
+    source: { sourceType: "pr", repoId: "gh:1001", sourceId: "51" },
+    ordering: { mode: "source_seq", sequence: 15 },
+    observedAt: 7000,
+  });
+
+  const w = team(db, writer, fullPolicy);
+  const r = team(db, reviewer, fullPolicy);
+  const resubmitAfterMerge = w.propose({
+    scope: FERN,
+    topic: "work/withheld",
+    kind: "working",
+    summary: "Resubmitted identical claim after merge.",
+    source: { scope: FERN, ref: "pr/withheld" },
+    base: 1,
+    request: "w2",
+  });
+  assert.throws(
+    () => r.review({ scope: FERN, id: resubmitAfterMerge.id, base: 1, action: "approve", reason: "restore" }),
+    hasError("conflict"),
+  );
+  assert.throws(() => r.get({ scope: FERN, topic: "work/withheld" }), hasError("missing"));
+
+  // Reopen moves revision to needs_review; approval on top of needs_review must also conflict.
+  applyTrackerEvent(db, bot, autoPolicy, {
+    workspace: WORKSPACE,
+    scope: FERN,
+    eventId: "evt-wh-16",
+    eventType: "reopened",
+    source: { sourceType: "pr", repoId: "gh:1001", sourceId: "51" },
+    ordering: { mode: "source_seq", sequence: 16 },
+    observedAt: 7001,
+  });
+  const resubmitAfterReopen = w.propose({
+    scope: FERN,
+    topic: "work/withheld",
+    kind: "working",
+    summary: "Resubmitted claim after reopen.",
+    source: { scope: FERN, ref: "pr/withheld" },
+    base: 1,
+    request: "w3",
+  });
+  assert.throws(
+    () => r.review({ scope: FERN, id: resubmitAfterReopen.id, base: 1, action: "approve", reason: "restore" }),
+    hasError("conflict"),
+  );
+  assert.throws(() => r.get({ scope: FERN, topic: "work/withheld" }), hasError("missing"));
+  db.close();
+});
+
+test("generation_id is shared across competing base=0 proposals, rejection+resubmit, and changes after physical purge (finding 4)", () => {
+  const db = setupDb();
+  const w = team(db, writer, fullPolicy);
+  const r = team(db, reviewer, fullPolicy);
+
+  const p1 = w.propose({
+    scope: FERN,
+    topic: "fact/gen",
+    kind: "fact",
+    summary: "First competing proposal.",
+    source: { scope: FERN, ref: "doc/a" },
+    base: 0,
+    request: "g1",
+  });
+  const p2 = w.propose({
+    scope: FERN,
+    topic: "fact/gen",
+    kind: "fact",
+    summary: "Second competing proposal.",
+    source: { scope: FERN, ref: "doc/b" },
+    base: 0,
+    request: "g2",
+  });
+  r.review({ scope: FERN, id: p1.id, base: 0, action: "reject", reason: "revise" });
+  const p3 = w.propose({
+    scope: FERN,
+    topic: "fact/gen",
+    kind: "fact",
+    summary: "Resubmitted after rejection.",
+    source: { scope: FERN, ref: "doc/c" },
+    base: 0,
+    request: "g3",
+  });
+  r.review({ scope: FERN, id: p2.id, base: 0, action: "approve", reason: "accepted" });
+
+  const genIds = db
+    .prepare("SELECT id, generation_id FROM team_topics WHERE scope=? AND topic=? ORDER BY seq ASC")
+    .all(FERN, "fact/gen") as { id: string; generation_id: string }[];
+  assert.equal(genIds.length, 3);
+  assert.equal(genIds[0]!.generation_id, genIds[1]!.generation_id);
+  assert.equal(genIds[1]!.generation_id, genIds[2]!.generation_id);
+  const firstGen = genIds[0]!.generation_id;
+  assert.ok(p3.id);
+
+  // Physical purge removes all rows of that incarnation; a new proposal gets a fresh generation_id.
+  db.prepare("DELETE FROM team_topics WHERE scope=? AND generation_id=?").run(FERN, firstGen);
+  w.propose({
+    scope: FERN,
+    topic: "fact/gen",
+    kind: "fact",
+    summary: "Brand new incarnation after purge.",
+    source: { scope: FERN, ref: "doc/d" },
+    base: 0,
+    request: "g4",
+  });
+  const newGen = db
+    .prepare("SELECT generation_id FROM team_topics WHERE scope=? AND topic=?")
+    .get(FERN, "fact/gen") as { generation_id: string };
+  assert.notEqual(newGen.generation_id, firstGen);
+  db.close();
+});
+
+test("applyTrackerEvent rejects issue_closed/pr and pr_merged/issue mismatches before any writes (finding 5)", () => {
+  const db = setupDb();
+  registerEvidence(db, {
+    workspace: WORKSPACE,
+    scope: FERN,
+    alias: "pr/mismatch",
+    sourceType: "pr",
+    repoId: "gh:1001",
+    sourceId: "61",
+  });
+  registerEvidence(db, {
+    workspace: WORKSPACE,
+    scope: FERN,
+    alias: "issue/mismatch",
+    sourceType: "issue",
+    repoId: "gh:1001",
+    sourceId: "62",
+  });
+  proposeAndApprove(db, {
+    scope: FERN,
+    topic: "work/pr-61",
+    kind: "working",
+    summary: "Linked to PR 61.",
+    ref: "pr/mismatch",
+    request: "m1",
+  });
+  proposeAndApprove(db, {
+    scope: FERN,
+    topic: "work/issue-62",
+    kind: "working",
+    summary: "Linked to issue 62.",
+    ref: "issue/mismatch",
+    request: "m2",
+  });
+
+  assert.throws(
+    () =>
+      applyTrackerEvent(db, bot, autoPolicy, {
+        workspace: WORKSPACE,
+        scope: FERN,
+        eventId: "evt-bad-close-pr",
+        eventType: "issue_closed",
+        source: { sourceType: "pr", repoId: "gh:1001", sourceId: "61" },
+        ordering: { mode: "source_seq", sequence: 10 },
+        observedAt: 8000,
+      }),
+    hasError("invalid"),
+  );
+  assert.throws(
+    () =>
+      applyTrackerEvent(db, bot, autoPolicy, {
+        workspace: WORKSPACE,
+        scope: FERN,
+        eventId: "evt-bad-merge-issue",
+        eventType: "pr_merged",
+        source: { sourceType: "issue", repoId: "gh:1001", sourceId: "62" },
+        ordering: { mode: "source_seq", sequence: 10 },
+        observedAt: 8001,
+      }),
+    hasError("invalid"),
+  );
+
+  // Zero ledger rows, zero evidence watermark rows, and both working topics remain active.
+  assert.equal((db.prepare("SELECT count(*) AS n FROM team_lifecycle_events").get() as { n: number }).n, 0);
+  assert.equal((db.prepare("SELECT count(*) AS n FROM team_lifecycle_outcomes").get() as { n: number }).n, 0);
+  assert.equal((db.prepare("SELECT count(*) AS n FROM team_evidence_watermarks").get() as { n: number }).n, 0);
+  const reader = team(db, writer, fullPolicy);
+  assert.equal(reader.get({ scope: FERN, topic: "work/pr-61" }).availability, "active");
+  assert.equal(reader.get({ scope: FERN, topic: "work/issue-62" }).availability, "active");
+  db.close();
 });
