@@ -1,6 +1,12 @@
 {
   "version": 1,
   "workspace": "ws-acme",
+  "legacyTopicRefs": [
+    {
+      "scope": "project/fern",
+      "ref": "pr/17"
+    }
+  ],
   "registry": [
     {
       "alias": "pr/alpha-17",
@@ -50,6 +56,7 @@
   "invalidEntries": [
     {
       "case": "path_traversal",
+      "expectedReason": "invalid_path",
       "alias": "file/bad-traversal",
       "scope": "project/fern",
       "sourceType": "file",
@@ -57,10 +64,12 @@
       "sourceId": null,
       "path": "docs/../../etc/passwd",
       "sourceRev": "a3f4c8d9e0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5",
+      "priorAlias": null,
       "expectValid": false
     },
     {
       "case": "embedded_credentials_repo",
+      "expectedReason": "invalid_repo_id",
       "alias": "pr/bad-creds",
       "scope": "project/fern",
       "sourceType": "pr",
@@ -68,10 +77,12 @@
       "sourceId": "17",
       "path": null,
       "sourceRev": null,
+      "priorAlias": null,
       "expectValid": false
     },
     {
       "case": "secret_like_alias",
+      "expectedReason": "invalid_alias",
       "alias": "sk_live_aaaaaaaaaaaaaaaa",
       "scope": "project/fern",
       "sourceType": "pr",
@@ -79,10 +90,12 @@
       "sourceId": "18",
       "path": null,
       "sourceRev": null,
+      "priorAlias": null,
       "expectValid": false
     },
     {
       "case": "short_non_hex_sha",
+      "expectedReason": "invalid_source_rev",
       "alias": "file/bad-sha",
       "scope": "project/fern",
       "sourceType": "file",
@@ -90,10 +103,12 @@
       "sourceId": null,
       "path": "docs/runbook.md",
       "sourceRev": "not-a-full-sha",
+      "priorAlias": null,
       "expectValid": false
     },
     {
       "case": "leading_slash_path",
+      "expectedReason": "invalid_path",
       "alias": "file/abs-path",
       "scope": "project/fern",
       "sourceType": "file",
@@ -101,6 +116,111 @@
       "sourceId": null,
       "path": "/etc/hosts",
       "sourceRev": "a3f4c8d9e0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5",
+      "priorAlias": null,
+      "expectValid": false
+    },
+    {
+      "case": "file_with_non_null_source_id",
+      "expectedReason": "file_source_id_must_be_null",
+      "alias": "file/non-null-id",
+      "scope": "project/fern",
+      "sourceType": "file",
+      "repoId": "gh:1001",
+      "sourceId": "17",
+      "path": "docs/runbook.md",
+      "sourceRev": "a3f4c8d9e0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5",
+      "priorAlias": null,
+      "expectValid": false
+    },
+    {
+      "case": "file_path_with_credential",
+      "expectedReason": "credential_in_path",
+      "alias": "file/cred-path",
+      "scope": "project/fern",
+      "sourceType": "file",
+      "repoId": "gh:1001",
+      "sourceId": null,
+      "path": "dir/password=fixture.txt",
+      "sourceRev": "a3f4c8d9e0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5",
+      "priorAlias": null,
+      "expectValid": false
+    },
+    {
+      "case": "source_id_with_provider_key",
+      "expectedReason": "credential_in_source_id",
+      "alias": "issue/cred-id",
+      "scope": "project/fern",
+      "sourceType": "issue",
+      "repoId": "gh:1001",
+      "sourceId": "ghp_1234567890abcdef1234567890abcdef",
+      "path": null,
+      "sourceRev": null,
+      "priorAlias": null,
+      "expectValid": false
+    },
+    {
+      "case": "prior_alias_missing",
+      "expectedReason": "prior_alias_missing",
+      "alias": "file/orphan-prior",
+      "scope": "project/fern",
+      "sourceType": "file",
+      "repoId": "gh:1001",
+      "sourceId": null,
+      "path": "docs/runbook-v3.md",
+      "sourceRev": "c4e5d6c7f8a90123456789abcdef0123456789ab",
+      "priorAlias": "file/does-not-exist",
+      "expectValid": false
+    },
+    {
+      "case": "prior_alias_cross_scope",
+      "expectedReason": "prior_alias_missing",
+      "alias": "file/cross-scope-prior",
+      "scope": "project/fern",
+      "sourceType": "pr",
+      "repoId": "gh:2002",
+      "sourceId": "19",
+      "path": null,
+      "sourceRev": null,
+      "priorAlias": "pr/beta-17",
+      "expectValid": false
+    },
+    {
+      "case": "prior_alias_cross_repo",
+      "expectedReason": "prior_alias_repo_mismatch",
+      "alias": "file/cross-repo-prior",
+      "scope": "project/fern",
+      "sourceType": "file",
+      "repoId": "gh:2002",
+      "sourceId": null,
+      "path": "docs/other-repo.md",
+      "sourceRev": "c4e5d6c7f8a90123456789abcdef0123456789ab",
+      "priorAlias": "file/runbook-v1",
+      "expectValid": false
+    },
+    {
+      "case": "conflicting_alias_rebind",
+      "expectedReason": "alias_immutable",
+      "alias": "file/runbook-v1",
+      "scope": "project/fern",
+      "sourceType": "file",
+      "repoId": "gh:1001",
+      "sourceId": null,
+      "path": "docs/replaced.md",
+      "sourceRev": "d4e5d6c7f8a90123456789abcdef0123456789ab",
+      "priorAlias": null,
+      "expectValid": false
+    },
+    {
+      "case": "legacy_alias_hijack",
+      "expectedReason": "legacy_alias_reserved",
+      "alias": "pr/17",
+      "scope": "project/fern",
+      "sourceType": "pr",
+      "repoId": "gh:9999",
+      "sourceId": "17",
+      "path": null,
+      "sourceRev": null,
+      "priorAlias": null,
       "expectValid": false
     }
   ],
@@ -120,6 +240,7 @@
     },
     {
       "case": "orphaned_legacy_alias_ignored_by_automation",
+      "scope": "project/fern",
       "legacyTopicAlias": "pr/17",
       "event": { "sourceType": "pr", "repoId": "gh:1001", "sourceId": "17" },
       "expectReadableIfAuthorized": true,
@@ -127,6 +248,9 @@
     },
     {
       "case": "redacted_read_hides_registry_fields",
+      "scope": "project/fern",
+      "topic": "ops/cert-rotation",
+      "alias": "file/runbook-v1",
       "readerHasTopicRead": true,
       "readerHasEvidenceRead": false,
       "expectedRecordSource": null,
