@@ -23,6 +23,24 @@ export type RegisterEvidenceInput = {
     path?: string | null;
     sourceRev?: string | null;
     priorAlias?: string | null;
+    observedSourceSeq?: number;
+};
+export type RecordEvidenceObservationInput = {
+    workspace: string;
+    scope: string;
+    alias: string;
+    affectedKind: "working" | "procedure";
+    sourceSeq: number;
+};
+export type EvidenceObservation = {
+    workspace: string;
+    scope: string;
+    alias: string;
+    affectedKind: "working" | "procedure";
+    lastEventType: string;
+    lastSourceSeq: number;
+    retired: boolean;
+    updatedAt: number;
 };
 export type TrackerEventType = "issue_closed" | "pr_merged" | "reopened";
 export type FileEventType = "file_changed" | "file_deleted" | "file_renamed";
@@ -145,6 +163,13 @@ export type LifecycleOptions = {
 export declare function registerEvidence(db: TeamDatabase, input: RegisterEvidenceInput, options?: {
     now?: () => number;
 }): EvidenceBinding;
+/**
+ * Host-only observation watermark recorder for verified source sequences.
+ * Requires the explicit `automate` grant on the target scope. Never clears retirement or overwrites closing events.
+ */
+export declare function recordEvidenceObservation(db: TeamDatabase, identity: Principal, policy: Policy, input: RecordEvidenceObservationInput, options?: {
+    now?: () => number;
+}): EvidenceObservation;
 /**
  * Host-only pure handler for normalized tracker lifecycle events (#18, ADR-lifecycle-events.md).
  * Requires the explicit `automate` grant on the target scope. Never exposed on MCP, CLI, or HTTP.
