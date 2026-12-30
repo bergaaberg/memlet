@@ -1,0 +1,113 @@
+{
+  "version": 1,
+  "clockNowMs": 1700000000000,
+  "cases": [
+    {
+      "id": "unauthorized_propose_actor",
+      "actorRights": ["read", "propose"],
+      "eventType": "pr_merged",
+      "expectedError": "missing",
+      "expectedAvailabilityChange": null
+    },
+    {
+      "id": "unauthorized_approve_actor",
+      "actorRights": ["read", "approve"],
+      "eventType": "file_changed",
+      "expectedError": "missing",
+      "expectedAvailabilityChange": null
+    },
+    {
+      "id": "unrelated_repo_noop",
+      "actorRights": ["automate"],
+      "eventType": "pr_merged",
+      "targetKind": "working",
+      "topicRepoId": "gh:1001",
+      "eventRepoId": "gh:9999",
+      "expectedOutcome": "noop",
+      "expectedAvailability": "active"
+    },
+    {
+      "id": "pr_merged_invalidates_working_only",
+      "actorRights": ["automate"],
+      "eventType": "pr_merged",
+      "targets": [
+        { "topic": "work/pr-17", "kind": "working", "expectedAvailability": "invalidated" },
+        { "topic": "db/moves", "kind": "decision", "expectedAvailability": "active" }
+      ],
+      "pendingProposalStaysPending": true
+    },
+    {
+      "id": "reopened_requires_fresh_confirmation",
+      "actorRights": ["automate"],
+      "eventType": "reopened",
+      "priorAvailability": "invalidated",
+      "ordering": { "mode": "source_seq", "priorSeq": 10, "eventSeq": 11 },
+      "expectedAvailability": "needs_review"
+    },
+    {
+      "id": "late_event_after_newer_verification_ignored",
+      "actorRights": ["automate"],
+      "eventType": "file_changed",
+      "targetKind": "procedure",
+      "ordering": { "mode": "source_seq", "priorSeq": 20, "eventSeq": 15 },
+      "expectedOutcome": "stale",
+      "expectedAvailability": "active"
+    },
+    {
+      "id": "ambiguous_git_revision_flags_needs_review",
+      "actorRights": ["automate"],
+      "eventType": "file_changed",
+      "targetKind": "procedure",
+      "ordering": { "mode": "ambiguous", "rev": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" },
+      "expectedOutcome": "needs_review",
+      "expectedAvailability": "needs_review"
+    },
+    {
+      "id": "file_rename_preserves_old_alias",
+      "actorRights": ["automate"],
+      "eventType": "file_renamed",
+      "targetKind": "procedure",
+      "expectedAvailability": "needs_review",
+      "expectedOldAliasImmutable": true
+    },
+    {
+      "id": "duplicate_event_idempotent",
+      "actorRights": ["automate"],
+      "eventType": "pr_merged",
+      "duplicateEventId": true,
+      "expectedOutcome": "duplicate"
+    },
+    {
+      "id": "concurrent_approval_race_atomic",
+      "actorRights": ["automate"],
+      "eventType": "pr_merged",
+      "concurrentWith": "review(approve)",
+      "expectSingleCurrentRevision": true,
+      "expectRebuildMatchesLive": true
+    },
+    {
+      "id": "episode_expiry_exact_boundary_due",
+      "actorRights": ["automate"],
+      "eventType": "episode_expired",
+      "targetKind": "episode",
+      "expiresAt": 1700000000000,
+      "expectedAvailability": "archived"
+    },
+    {
+      "id": "episode_expiry_exact_boundary_future",
+      "actorRights": ["automate"],
+      "eventType": "episode_expired",
+      "targetKind": "episode",
+      "expiresAt": 1700000000001,
+      "expectedAvailability": "active"
+    },
+    {
+      "id": "decision_never_expires_by_age",
+      "actorRights": ["automate"],
+      "eventType": "episode_expired",
+      "targetKind": "decision",
+      "expiresAt": 1600000000000,
+      "expectedAvailability": "active"
+    }
+  ]
+}
