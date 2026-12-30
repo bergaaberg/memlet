@@ -125,6 +125,7 @@ CREATE TABLE IF NOT EXISTS team_evidence_watermarks (
   last_event_type TEXT NOT NULL,
   last_source_seq INTEGER NOT NULL DEFAULT 0,
   retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0, 1)),
+  non_seq_dirty INTEGER NOT NULL DEFAULT 0 CHECK(non_seq_dirty IN (0, 1)),
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (workspace, scope, alias, affected_kind)
 );`;
@@ -168,6 +169,10 @@ export function migrateTeam(db) {
         db.exec(triggers);
         db.exec(generationTriggers);
         db.exec(m5Tables);
+        const wmCols = new Set(rows(db, "PRAGMA table_info(team_evidence_watermarks)").map((c) => c.name));
+        if (!wmCols.has("non_seq_dirty")) {
+            db.exec("ALTER TABLE team_evidence_watermarks ADD COLUMN non_seq_dirty INTEGER NOT NULL DEFAULT 0 CHECK(non_seq_dirty IN (0, 1));");
+        }
     });
 }
 // Operator-only recovery, never exposed to agent clients.
