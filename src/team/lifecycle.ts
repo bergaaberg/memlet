@@ -101,6 +101,32 @@ export type LifecycleHistoryEntry = {
   appliedAt: number;
 };
 
+export type ArchiveExpiredEpisodesInput = {
+  workspace: string;
+  scope: string;
+  batchId: string;
+  dryRun?: boolean;
+  batchSize?: number;
+  cursor?: number;
+  now?: number;
+};
+
+export type ArchiveExpiredEpisodesResult = {
+  dryRun: boolean;
+  workspace: string;
+  scope: string;
+  batchId: string;
+  status: "preview" | "processed" | "duplicate";
+  now: number;
+  eligibleIds: string[];
+  eligibleCount: number;
+  archivedIds: string[];
+  archivedCount: number;
+  retainedCount: number;
+  hasMore: boolean;
+  nextCursor: number | null;
+};
+
 export type TrackerEvent = {
   workspace: string;
   scope: string;
@@ -579,6 +605,7 @@ export function applyTrackerEvent(
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(workspace, scope, eventId, payloadHash, eventType, principal.actor, observedAt, appliedAt);
 
+    outcomes.sort((a, b) => (a.generationId < b.generationId ? -1 : a.generationId > b.generationId ? 1 : 0));
     const insertOutcome = db.prepare(
       `INSERT INTO team_lifecycle_outcomes
       (workspace, scope, event_id, generation_id, revision, outcome, new_availability, fresh_evidence_alias)
@@ -959,6 +986,7 @@ export function applyFileEvent(
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(workspace, scope, eventId, payloadHash, eventType, principal.actor, observedAt, appliedAt);
 
+    outcomes.sort((a, b) => (a.generationId < b.generationId ? -1 : a.generationId > b.generationId ? 1 : 0));
     const insertOutcome = db.prepare(
       `INSERT INTO team_lifecycle_outcomes
       (workspace, scope, event_id, generation_id, revision, outcome, new_availability, fresh_evidence_alias)
@@ -1239,4 +1267,198 @@ export function lifecycleHistory(
     observedAt: r.observed_at,
     appliedAt: r.applied_at,
   }));
+}
+
+/**
+ * Explicit maintenance command for archiving expired temporary episodes in bounded resumable batches (#20).
+ * Uses an injected clock; never expires decisions, facts, procedures, or working memory.
+ */
+export function archiveExpiredEpisodes(
+  db: TeamDatabase,
+  identity: Principal,
+  policy: Policy,
+  input: ArchiveExpiredEpisodesInput,
+  options: LifecycleOptions = {},
+): ArchiveExpiredEpisodesResult {
+  checkBackend(db);
+  const principal = Object.freeze({ actor: label(identity.actor), client: label(identity.client) });
+  shape(input, "workspace scope batchId dryRun batchSize cursor now");
+  const workspace = label(input.workspace);
+  const scope = label(input.scope);
+  if (policy.allows(principal, scope, "automate") !== true) {
+    throw new TeamError("missing");
+  }
+  const batchId = requestKey(input.batchId);
+  const dryRun = input.dryRun === undefined ? false : input.dryRun;
+  valid(typeof dryRun === "boolean");
+  const batchSize = integer(input.batchSize ?? 50, 1, 100);
+  const cursor = integer(input.cursor ?? 0, 0);
+  const nowMs = integer(input.now ?? (options.now ?? Date.now)(), 0);
+
+  if (dryRun) {
+    return atomic(db, false, () => {
+      const eligible = rows<{ seq: number; id: string }>(
+        db,
+        `SELECT seq, id FROM team_topics
+        WHERE scope=? AND kind='episode' AND status='current' AND availability='active'
+          AND expires_at IS NOT NULL AND expires_at <= ? AND seq > ?
+        ORDER BY seq ASC
+        LIMIT ?`,
+        scope,
+        nowMs,
+        cursor,
+        batchSize + 1,
+      );
+      const hasMore = eligible.length > batchSize;
+      const slice = eligible.slice(0, batchSize);
+      const [retained] = rows<{ n: number }>(
+        db,
+        `SELECT count(*) AS n FROM team_topics
+        WHERE scope=? AND kind='episode' AND status='current' AND availability='active'
+          AND (expires_at IS NULL OR expires_at > ?)`,
+        scope,
+        nowMs,
+      );
+      return {
+        dryRun: true,
+        workspace,
+        scope,
+        batchId,
+        status: "preview",
+        now: nowMs,
+        eligibleIds: slice.map((r) => r.id),
+        eligibleCount: slice.length,
+        archivedIds: [],
+        archivedCount: 0,
+        retainedCount: retained!.n,
+        hasMore,
+        nextCursor: hasMore ? slice[slice.length - 1]!.seq : null,
+      };
+    });
+  }
+
+  const payloadHash = sha256Hex(
+    JSON.stringify(["memlet-episode-expiry-v1", scope, batchSize, cursor, nowMs]),
+  );
+
+  const result = atomic(db, true, (): ArchiveExpiredEpisodesResult => {
+    const existing = rows<{ payload_hash: string; applied_at: number }>(
+      db,
+      "SELECT payload_hash, applied_at FROM team_lifecycle_events WHERE workspace=? AND scope=? AND event_id=?",
+      workspace,
+      scope,
+      batchId,
+    )[0];
+    if (existing) {
+      if (existing.payload_hash !== payloadHash) {
+        throw new TeamError("conflict");
+      }
+      const priorIds = rows<{ id: string }>(
+        db,
+        `SELECT t.id FROM team_lifecycle_outcomes o
+        JOIN team_topics t ON t.generation_id = o.generation_id AND t.revision = o.revision AND t.scope = o.scope
+        WHERE o.workspace=? AND o.scope=? AND o.event_id=?
+        ORDER BY t.seq ASC`,
+        workspace,
+        scope,
+        batchId,
+      ).map((r) => r.id);
+      const [retained] = rows<{ n: number }>(
+        db,
+        `SELECT count(*) AS n FROM team_topics
+        WHERE scope=? AND kind='episode' AND status='current' AND availability='active'`,
+        scope,
+      );
+      return {
+        dryRun: false,
+        workspace,
+        scope,
+        batchId,
+        status: "duplicate",
+        now: nowMs,
+        eligibleIds: priorIds,
+        eligibleCount: priorIds.length,
+        archivedIds: priorIds,
+        archivedCount: priorIds.length,
+        retainedCount: retained!.n,
+        hasMore: false,
+        nextCursor: null,
+      };
+    }
+
+    const candidates = rows<{ seq: number; id: string; generation_id: string; revision: number }>(
+      db,
+      `SELECT seq, id, generation_id, revision FROM team_topics
+      WHERE scope=? AND kind='episode' AND status='current' AND availability='active'
+        AND expires_at IS NOT NULL AND expires_at <= ? AND seq > ?
+      ORDER BY seq ASC
+      LIMIT ?`,
+      scope,
+      nowMs,
+      cursor,
+      batchSize + 1,
+    );
+    const hasMore = candidates.length > batchSize;
+    const batch = candidates.slice(0, batchSize);
+    const appliedAt = (options.now ?? Date.now)();
+
+    const archiveStmt = db.prepare("UPDATE team_topics SET availability='archived' WHERE seq=?");
+    for (const row of batch) {
+      archiveStmt.run(row.seq);
+    }
+
+    db.prepare(
+      `INSERT INTO team_lifecycle_events
+      (workspace, scope, event_id, payload_hash, event_type, actor, observed_at, applied_at)
+      VALUES (?, ?, ?, ?, 'episode_expired', ?, ?, ?)`,
+    ).run(workspace, scope, batchId, payloadHash, principal.actor, nowMs, appliedAt);
+
+    const insertOutcome = db.prepare(
+      `INSERT INTO team_lifecycle_outcomes
+      (workspace, scope, event_id, generation_id, revision, outcome, new_availability, fresh_evidence_alias)
+      VALUES (?, ?, ?, ?, ?, 'applied', 'archived', NULL)`,
+    );
+    for (const row of batch) {
+      insertOutcome.run(workspace, scope, batchId, row.generation_id, row.revision);
+    }
+
+    const [retained] = rows<{ n: number }>(
+      db,
+      `SELECT count(*) AS n FROM team_topics
+      WHERE scope=? AND kind='episode' AND status='current' AND availability='active'`,
+      scope,
+    );
+
+    const ids = batch.map((r) => r.id);
+    return {
+      dryRun: false,
+      workspace,
+      scope,
+      batchId,
+      status: "processed",
+      now: nowMs,
+      eligibleIds: ids,
+      eligibleCount: ids.length,
+      archivedIds: ids,
+      archivedCount: ids.length,
+      retainedCount: retained!.n,
+      hasMore,
+      nextCursor: hasMore ? batch[batch.length - 1]!.seq : null,
+    };
+  });
+
+  if (result.status !== "preview") {
+    options.onEvent?.({
+      workspace: result.workspace,
+      scope: result.scope,
+      eventId: result.batchId,
+      eventType: "episode_expired",
+      actor: principal.actor,
+      status: result.status,
+      outcomeCount: result.archivedCount,
+      appliedAt: (options.now ?? Date.now)(),
+    });
+  }
+
+  return result;
 }

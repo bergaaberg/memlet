@@ -188,7 +188,13 @@ export function migrateTeam(db: TeamDatabase) {
         "ALTER TABLE team_topics ADD COLUMN base_availability TEXT NOT NULL DEFAULT 'active' CHECK(base_availability IN ('active','needs_review','invalidated','archived'));",
       );
     }
+    if (!columns.has("expires_at")) {
+      db.exec("ALTER TABLE team_topics ADD COLUMN expires_at INTEGER DEFAULT NULL CHECK(expires_at IS NULL OR expires_at > 0);");
+    }
     db.exec("CREATE INDEX IF NOT EXISTS team_topics_generation ON team_topics(generation_id);");
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS team_episodes_expiry ON team_topics(scope, expires_at, seq) WHERE kind='episode' AND status='current' AND availability='active' AND expires_at IS NOT NULL;",
+    );
     db.exec(triggers);
     db.exec(generationTriggers);
     db.exec(m5Tables);

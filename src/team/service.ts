@@ -13,7 +13,7 @@ import { atomic, checkBackend, rows, type TeamDatabase } from "./storage.ts";
 import { integer, label, prose, requestKey, shape, valid } from "./validation.ts";
 import { retrieve } from "./search.ts";
 
-type Row = Omit<RecordView, "source"> & {
+type Row = Omit<RecordView, "source" | "expiresAt"> & {
   sourceScope: string;
   ref: string;
   request: string;
@@ -21,6 +21,7 @@ type Row = Omit<RecordView, "source"> & {
   generation_id: string;
   observed_source_seq: number;
   base_availability: RecordView["availability"];
+  expires_at: number | null;
 };
 function recordId(id: string) {
   valid(typeof id === "string" && id.length > 0 && id.length <= 120);
@@ -71,6 +72,7 @@ export function team(db: TeamDatabase, identity: Principal, policy: Policy, pins
       reason: row.reason,
       reviewed: row.reviewed,
       source: visible(sourceScope, ref) ? { scope: sourceScope, ref } : null,
+      ...(row.expires_at !== null ? { expiresAt: row.expires_at } : {}),
     };
   }
   const byId = (scope: string, id: string) =>
@@ -80,7 +82,7 @@ export function team(db: TeamDatabase, identity: Principal, policy: Policy, pins
 
   // Also used by restore, within the caller's transaction.
   function submit(input: Draft, restoredFrom: number | null = null) {
-    shape(input, "scope topic summary kind source base request observedSourceSeq");
+    shape(input, "scope topic summary kind source base request observedSourceSeq expiresAt");
     key(input, "propose");
     const { scope, topic, kind, source } = input;
     shape(source, "scope ref");
@@ -91,6 +93,11 @@ export function team(db: TeamDatabase, identity: Principal, policy: Policy, pins
       summary = prose(input.summary),
       base = integer(input.base),
       observedSourceSeq = input.observedSourceSeq === undefined ? 0 : integer(input.observedSourceSeq, 0);
+    let expiresAt: number | null = null;
+    if (input.expiresAt !== undefined) {
+      valid(kind === "episode");
+      expiresAt = integer(input.expiresAt, 1);
+    }
     const prior = rows<Row>(
       db,
       "SELECT * FROM team_topics WHERE scope=? AND author=? AND client=? AND request=?",
@@ -107,7 +114,8 @@ export function team(db: TeamDatabase, identity: Principal, policy: Policy, pins
           prior.summary === summary &&
           prior.base === base &&
           prior.restoredFrom === restoredFrom &&
-          prior.observed_source_seq === observedSourceSeq,
+          prior.observed_source_seq === observedSourceSeq &&
+          prior.expires_at === expiresAt,
       );
       return view(prior);
     }
@@ -125,8 +133,8 @@ export function team(db: TeamDatabase, identity: Principal, policy: Policy, pins
     const baseAvailability = cur ? cur.availability : "active";
     db.prepare(
       `INSERT INTO team_topics
-      (id,generation_id,scope,topic,kind,summary,sourceScope,ref,author,client,request,created,base,restoredFrom,observed_source_seq,base_availability,status)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')`,
+      (id,generation_id,scope,topic,kind,summary,sourceScope,ref,author,client,request,created,base,restoredFrom,observed_source_seq,base_availability,expires_at,status)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')`,
     ).run(
       id,
       generationId,
@@ -144,6 +152,7 @@ export function team(db: TeamDatabase, identity: Principal, policy: Policy, pins
       restoredFrom,
       observedSourceSeq,
       baseAvailability,
+      expiresAt,
     );
     return view(byId(scope, id));
   }
