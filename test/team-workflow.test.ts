@@ -11,8 +11,10 @@ import {
   taskStart,
   workflowRequestKey,
   WorkflowRetryError,
+  WorkflowTransientError,
   type WorkflowClient,
 } from "../src/team/workflow.ts";
+import { createMcpWorkflowClient } from "../eval/team/workflow-example.ts";
 
 function toAsync(service: Team): AsyncTeam {
   return {
@@ -56,6 +58,15 @@ test("taskStart selects search vs orient and taskFinish enforces explicit outcom
 
   await assert.rejects(() => taskStart(wrapped, { taskId: "", scopes: ["project/fern"] }), new TeamError("invalid"));
   await assert.rejects(() => taskStart(wrapped, { taskId: "t-1", scopes: [] }), new TeamError("invalid"));
+  await assert.rejects(
+    () => taskStart(wrapped, { taskId: "t-1", scopes: ["project/fern"], query: 123 as unknown as string }),
+    new TeamError("invalid"),
+  );
+  await assert.rejects(
+    () => taskStart(wrapped, { taskId: "t-1", scopes: ["project/fern"], limit: 3 }),
+    new TeamError("invalid"),
+  );
+  assert.equal(calls, 0);
 
   const o = await taskStart(wrapped, { taskId: "t-1", scopes: ["project/fern"] });
   assert.equal(o.mode, "orient");
@@ -71,6 +82,55 @@ test("taskStart selects search vs orient and taskFinish enforces explicit outcom
     new TeamError("invalid"),
   );
   await assert.rejects(
+    () =>
+      taskFinish(wrapped, {
+        outcome: "no_change",
+        taskId: "t-1",
+        reason: "No change.",
+        proposal: {
+          scope: "project/fern",
+          topic: "db/moves",
+          kind: "decision",
+          summary: "Should not be discarded silently.",
+          source: { scope: "project/fern", ref: "pr/17" },
+          base: 0,
+        },
+      } as unknown as Parameters<typeof taskFinish>[1]),
+    new TeamError("invalid"),
+  );
+  await assert.rejects(
+    () =>
+      taskFinish(wrapped, {
+        outcome: "propose",
+        taskId: "t-1",
+        proposal: {
+          topic: "db/moves",
+          kind: "decision",
+          summary: "Missing scope.",
+          source: { scope: "project/fern", ref: "pr/17" },
+          base: 0,
+        },
+      } as unknown as Parameters<typeof taskFinish>[1]),
+    new TeamError("invalid"),
+  );
+  await assert.rejects(
+    () =>
+      taskFinish(wrapped, {
+        outcome: "propose",
+        taskId: "t-1",
+        reason: "Contradictory reason field.",
+        proposal: {
+          scope: "project/fern",
+          topic: "db/moves",
+          kind: "decision",
+          summary: "Extra field.",
+          source: { scope: "project/fern", ref: "pr/17" },
+          base: 0,
+        },
+      } as unknown as Parameters<typeof taskFinish>[1]),
+    new TeamError("invalid"),
+  );
+  await assert.rejects(
     () => taskFinish(wrapped, { outcome: "invalid" } as unknown as Parameters<typeof taskFinish>[1]),
     new TeamError("invalid"),
   );
@@ -80,6 +140,107 @@ test("taskStart selects search vs orient and taskFinish enforces explicit outcom
   assert.equal(done.requests, 0);
   assert.equal(calls, 2);
   db.close();
+});
+
+test("taskFinish propagates AbortError, treats unknown errors as non-retryable, and deduplicates lost response after commit", async () => {
+  const db = new DatabaseSync(":memory:");
+  migrateTeam(db);
+  const policy: Policy = { allows: () => true, evidence: () => true };
+  const svc = toAsync(team(db, { actor: "ana", client: "mcp-builder" }, policy));
+  const scope = "project/fern";
+
+  const baseInput = {
+    outcome: "propose" as const,
+    taskId: "t-errors",
+    proposal: {
+      scope,
+      topic: "db/moves",
+      kind: "decision" as const,
+      summary: "Transfer ownership through site_moves.",
+      source: { scope, ref: "pr/17" },
+      base: 0,
+    },
+  };
+
+  // Explicit AbortError (both DOMException and duck-typed) propagates directly.
+  const abortDom = new DOMException("cancelled", "AbortError");
+  await assert.rejects(
+    () =>
+      taskFinish({ ...svc, propose: async () => { throw abortDom; } }, baseInput),
+    (err: unknown) => err === abortDom,
+  );
+  const abortObj = Object.assign(new Error("aborted"), { name: "AbortError" });
+  await assert.rejects(
+    () =>
+      taskFinish({ ...svc, propose: async () => { throw abortObj; } }, baseInput),
+    (err: unknown) => err === abortObj,
+  );
+
+  // Plain configuration Error is classified conservatively as non-retryable.
+  await assert.rejects(
+    () =>
+      taskFinish({ ...svc, propose: async () => { throw new Error("Bad config"); } }, baseInput),
+    (err: unknown) => {
+      assert.ok(err instanceof WorkflowRetryError);
+      assert.equal(err.retryable, false);
+      assert.equal(err.code, "unexpected_error");
+      return true;
+    },
+  );
+
+  // HTTP 500 is retryable.
+  await assert.rejects(
+    () =>
+      taskFinish({ ...svc, propose: async () => { throw new TeamHttpError(500, "internal"); } }, baseInput),
+    (err: unknown) => {
+      assert.ok(err instanceof WorkflowRetryError);
+      assert.equal(err.retryable, true);
+      return true;
+    },
+  );
+
+  // Lost response AFTER server commits -> retryable, and replay leaves exactly 1 pending row.
+  let loseResponseOnce = true;
+  const flakyCommitClient: WorkflowClient = {
+    ...svc,
+    propose: async (input) => {
+      const saved = await svc.propose(input);
+      if (loseResponseOnce) {
+        loseResponseOnce = false;
+        throw new WorkflowTransientError("response_lost", "Connection reset after commit");
+      }
+      return saved;
+    },
+  };
+  await assert.rejects(
+    () => taskFinish(flakyCommitClient, baseInput),
+    (err: unknown) => {
+      assert.ok(err instanceof WorkflowRetryError);
+      assert.equal(err.retryable, true);
+      assert.equal(err.code, "response_lost");
+      return true;
+    },
+  );
+  const replayed = await taskFinish(flakyCommitClient, baseInput);
+  assert.equal(replayed.outcome, "proposed");
+  assert.deepEqual(
+    (await svc.listPending({ scope })).map((p) => p.id),
+    [replayed.proposal.id],
+  );
+  db.close();
+});
+
+test("walkthrough MCP client rejects promptly and closes cleanly when child exits before initialize", async () => {
+  const mcp = createMcpWorkflowClient(
+    {},
+    { command: process.execPath, args: ["-e", "process.exit(1)"], timeoutMs: 2_000 },
+  );
+  await assert.rejects(
+    () => mcp.init(),
+    (err: unknown) =>
+      err instanceof Error && (err as Error & { code?: string }).code === "mcp_closed" && /exited/i.test(err.message),
+  );
+  await mcp.close();
 });
 
 test("replaying taskFinish deduplicates proposals and transient failures retry safely without approving", async () => {

@@ -1,6 +1,18 @@
-import { TeamError } from "./contract.js";
+import { kinds, TeamError } from "./contract.js";
 import { TeamHttpError } from "./http.js";
 const RETRY_GUIDANCE = "Retry taskFinish with the same authenticated client identity and the same request key. Do not switch clients on retry and do not auto-approve.";
+const TOPIC_KINDS = new Set(kinds);
+/**
+ * Adapters throw this error to explicitly signal a transient transport failure
+ * (for example a lost response or timeout). Unknown errors default to non-retryable.
+ */
+export class WorkflowTransientError extends Error {
+    code;
+    constructor(code = "transient", message = "Transient transport failure") {
+        super(message);
+        this.code = code;
+    }
+}
 export class WorkflowRetryError extends Error {
     taskId;
     request;
@@ -16,7 +28,30 @@ export class WorkflowRetryError extends Error {
         this.guidance = guidance;
     }
 }
+function isPlainObject(value) {
+    if (typeof value !== "object" || value === null || Array.isArray(value))
+        return false;
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+}
+function hasOnlyKeys(obj, allowed) {
+    const allowedSet = new Set(allowed);
+    return Object.keys(obj).every((k) => allowedSet.has(k));
+}
+function isNonEmptyString(value) {
+    return typeof value === "string" && value.trim().length > 0;
+}
+function isSafeInt(value, min = 0) {
+    return typeof value === "number" && Number.isSafeInteger(value) && value >= min;
+}
+function isAbortError(error) {
+    return ((typeof DOMException !== "undefined" && error instanceof DOMException && error.name === "AbortError") ||
+        (typeof error === "object" && error !== null && error.name === "AbortError"));
+}
 function classifyFailure(taskId, request, error) {
+    if (error instanceof WorkflowTransientError) {
+        return new WorkflowRetryError(taskId, request, error.code, true, RETRY_GUIDANCE);
+    }
     if (error instanceof TeamError) {
         switch (error.code) {
             case "conflict":
@@ -35,7 +70,7 @@ function classifyFailure(taskId, request, error) {
             ? RETRY_GUIDANCE
             : `Proposal failed (${error.code}, HTTP ${error.status}). Resolve credentials or request issue before retrying; never auto-approve.`);
     }
-    return new WorkflowRetryError(taskId, request, "network_error", true, RETRY_GUIDANCE);
+    return new WorkflowRetryError(taskId, request, "unexpected_error", false, "Proposal failed with an unexpected error. Inspect local configuration or adapter logs before retrying; never auto-approve.");
 }
 /**
  * Deterministic RFC 4122 v5-shaped UUID derived from (taskId, scope, topic, base)
@@ -43,10 +78,13 @@ function classifyFailure(taskId, request, error) {
  * tripping secret heuristics.
  */
 export async function workflowRequestKey(input) {
-    if (!input.taskId.trim() || !input.scope.trim() || !input.topic.trim()) {
+    if (!isPlainObject(input) || !hasOnlyKeys(input, ["taskId", "scope", "topic", "base"])) {
         throw new TeamError("invalid");
     }
-    if (!Number.isSafeInteger(input.base) || input.base < 0) {
+    if (!isNonEmptyString(input.taskId) || !isNonEmptyString(input.scope) || !isNonEmptyString(input.topic)) {
+        throw new TeamError("invalid");
+    }
+    if (!isSafeInt(input.base, 0)) {
         throw new TeamError("invalid");
     }
     const canonical = JSON.stringify(["memlet-workflow-v1", input.taskId, input.scope, input.topic, input.base]);
@@ -58,13 +96,25 @@ export async function workflowRequestKey(input) {
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 export async function taskStart(client, input) {
-    if (!input || typeof input !== "object" || typeof input.taskId !== "string" || !input.taskId.trim()) {
+    if (!isPlainObject(input) || !hasOnlyKeys(input, ["taskId", "scopes", "query", "budget", "limit"])) {
         throw new TeamError("invalid");
     }
-    if (!Array.isArray(input.scopes) || input.scopes.length === 0) {
+    if (!isNonEmptyString(input.taskId)) {
         throw new TeamError("invalid");
     }
-    const query = typeof input.query === "string" ? input.query.trim() : "";
+    if (!Array.isArray(input.scopes) || input.scopes.length === 0 || !input.scopes.every(isNonEmptyString)) {
+        throw new TeamError("invalid");
+    }
+    if (input.query !== undefined && typeof input.query !== "string") {
+        throw new TeamError("invalid");
+    }
+    if (input.budget !== undefined && !isSafeInt(input.budget, 0)) {
+        throw new TeamError("invalid");
+    }
+    if (input.limit !== undefined && !isSafeInt(input.limit, 1)) {
+        throw new TeamError("invalid");
+    }
+    const query = input.query?.trim() ?? "";
     if (query.length > 0) {
         const packet = await client.search({
             scopes: input.scopes,
@@ -74,6 +124,9 @@ export async function taskStart(client, input) {
         });
         return { taskId: input.taskId, mode: "search", packet, requests: 1, tokens: packet.tokens };
     }
+    if (input.limit !== undefined) {
+        throw new TeamError("invalid");
+    }
     const packet = await client.orient({
         scopes: input.scopes,
         ...(input.budget !== undefined ? { budget: input.budget } : {}),
@@ -81,10 +134,12 @@ export async function taskStart(client, input) {
     return { taskId: input.taskId, mode: "orient", packet, requests: 1, tokens: packet.tokens };
 }
 export async function taskFinish(client, input) {
-    if (!input || typeof input !== "object" || typeof input.taskId !== "string" || !input.taskId.trim()) {
+    if (!isPlainObject(input) || !isNonEmptyString(input.taskId)) {
         throw new TeamError("invalid");
     }
     if (input.outcome === "no_change") {
+        if (!hasOnlyKeys(input, ["outcome", "taskId", "reason"]))
+            throw new TeamError("invalid");
         if (typeof input.reason !== "string")
             throw new TeamError("invalid");
         const reason = input.reason.trim();
@@ -93,20 +148,44 @@ export async function taskFinish(client, input) {
         return { outcome: "no_change", taskId: input.taskId, reason, requests: 0 };
     }
     if (input.outcome === "propose") {
-        if (!input.proposal || typeof input.proposal !== "object")
+        if (!hasOnlyKeys(input, ["outcome", "taskId", "proposal"]))
             throw new TeamError("invalid");
-        const request = input.proposal.request ??
+        const p = input.proposal;
+        if (!isPlainObject(p) ||
+            !hasOnlyKeys(p, ["scope", "topic", "kind", "summary", "source", "base", "request"])) {
+            throw new TeamError("invalid");
+        }
+        if (!isNonEmptyString(p.scope) || !isNonEmptyString(p.topic))
+            throw new TeamError("invalid");
+        if (typeof p.kind !== "string" || !TOPIC_KINDS.has(p.kind))
+            throw new TeamError("invalid");
+        if (typeof p.summary !== "string")
+            throw new TeamError("invalid");
+        if (!isSafeInt(p.base, 0))
+            throw new TeamError("invalid");
+        if (p.request !== undefined && !isNonEmptyString(p.request))
+            throw new TeamError("invalid");
+        if (!isPlainObject(p.source) ||
+            !hasOnlyKeys(p.source, ["scope", "ref"]) ||
+            typeof p.source.scope !== "string" ||
+            typeof p.source.ref !== "string") {
+            throw new TeamError("invalid");
+        }
+        const proposalInput = p;
+        const request = proposalInput.request ??
             (await workflowRequestKey({
                 taskId: input.taskId,
-                scope: input.proposal.scope,
-                topic: input.proposal.topic,
-                base: input.proposal.base,
+                scope: proposalInput.scope,
+                topic: proposalInput.topic,
+                base: proposalInput.base,
             }));
         try {
-            const proposal = await client.propose({ ...input.proposal, request });
+            const proposal = await client.propose({ ...proposalInput, request });
             return { outcome: "proposed", taskId: input.taskId, request, proposal, requests: 1 };
         }
         catch (error) {
+            if (isAbortError(error))
+                throw error;
             throw classifyFailure(input.taskId, request, error);
         }
     }

@@ -38,6 +38,14 @@ export type TaskFinishResult = {
     proposal: RecordView;
     requests: 1;
 };
+/**
+ * Adapters throw this error to explicitly signal a transient transport failure
+ * (for example a lost response or timeout). Unknown errors default to non-retryable.
+ */
+export declare class WorkflowTransientError extends Error {
+    readonly code: string;
+    constructor(code?: string, message?: string);
+}
 export declare class WorkflowRetryError extends Error {
     readonly taskId: string;
     readonly request: string;
