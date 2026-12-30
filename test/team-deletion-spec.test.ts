@@ -162,7 +162,7 @@ function createStagingDb() {
       PRIMARY KEY (workspace, scope, alias, affected_kind)
     );
 
-    -- Local purge outbox carrying restore_fence_epoch.
+    -- Local purge outbox carrying restore_fence_epoch and delivery ack timestamp.
     CREATE TABLE team_purge_outbox (
       ledger_seq INTEGER PRIMARY KEY AUTOINCREMENT,
       workspace_id TEXT NOT NULL,
@@ -172,7 +172,21 @@ function createStagingDb() {
       purged_at INTEGER NOT NULL,
       actor_hash TEXT NOT NULL,
       confirmation_hash TEXT NOT NULL,
-      fence_epoch INTEGER NOT NULL
+      fence_epoch INTEGER NOT NULL,
+      delivered_at INTEGER
+    );
+
+    -- Independent deletion ledger store (separate retention/backup domain).
+    CREATE TABLE team_deletion_ledger (
+      workspace_id TEXT NOT NULL,
+      ledger_seq INTEGER NOT NULL,
+      generation_id TEXT NOT NULL,
+      scope_hash TEXT NOT NULL,
+      target_kind TEXT NOT NULL,
+      purged_at INTEGER NOT NULL,
+      actor_hash TEXT NOT NULL,
+      confirmation_hash TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, ledger_seq)
     );
 
     -- Independent deletion frontier table with durable restore-in-progress exclusion.
@@ -292,6 +306,129 @@ function beginRestore(db: DatabaseSync, workspaceId: string, restoreId: string) 
     committedFrontierSeq: row.committed_frontier_seq,
     fenceEpoch: nextEpoch,
   };
+}
+
+function abortRestore(db: DatabaseSync, workspaceId: string, restoreId: string) {
+  const row = db
+    .prepare("SELECT restore_in_progress, active_restore_id FROM team_deletion_frontier WHERE workspace_id = ?")
+    .get(workspaceId) as { restore_in_progress: number; active_restore_id: string | null };
+  if (row.restore_in_progress !== 1 || row.active_restore_id !== restoreId) {
+    throw Object.assign(new Error("invalid_restore_state"), { code: "invalid_restore_state" });
+  }
+  // Release exclusion while keeping restore_fence_epoch monotonically bumped.
+  db.prepare("UPDATE team_deletion_frontier SET restore_in_progress = 0, active_restore_id = NULL WHERE workspace_id = ?").run(
+    workspaceId,
+  );
+}
+
+function advanceSqliteSequence(db: DatabaseSync, table: string, target: number) {
+  const existing = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = ?").get(table) as { seq: number } | undefined;
+  if (!existing) {
+    db.prepare("INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)").run(table, target);
+  } else if (existing.seq < target) {
+    db.prepare("UPDATE sqlite_sequence SET seq = ? WHERE name = ?").run(target, table);
+  }
+}
+
+function reconcileOutbox(
+  db: DatabaseSync,
+  workspaceId: string,
+  options: { restoreId?: string; adoptedEpoch: number; nowMs: number },
+): number {
+  const frontier = db
+    .prepare("SELECT committed_frontier_seq, restore_fence_epoch, restore_in_progress, active_restore_id FROM team_deletion_frontier WHERE workspace_id = ?")
+    .get(workspaceId) as {
+    committed_frontier_seq: number;
+    restore_fence_epoch: number;
+    restore_in_progress: number;
+    active_restore_id: string | null;
+  };
+  const isAuthorizedRestore =
+    options.restoreId !== undefined &&
+    frontier.restore_in_progress === 1 &&
+    frontier.active_restore_id === options.restoreId &&
+    options.adoptedEpoch === frontier.restore_fence_epoch;
+  if (!isAuthorizedRestore && frontier.restore_in_progress === 1) {
+    throw Object.assign(new Error("restore_in_progress"), { code: "restore_in_progress" });
+  }
+  if (options.adoptedEpoch !== frontier.restore_fence_epoch) {
+    throw Object.assign(new Error("stale_restore_epoch"), { code: "stale_restore_epoch" });
+  }
+
+  let currentFrontier = frontier.committed_frontier_seq;
+  const undelivered = db
+    .prepare(
+      "SELECT ledger_seq, workspace_id, generation_id, scope_hash, target_kind, purged_at, actor_hash, confirmation_hash, fence_epoch FROM team_purge_outbox WHERE workspace_id = ? AND delivered_at IS NULL ORDER BY ledger_seq ASC",
+    )
+    .all(workspaceId) as {
+    ledger_seq: number;
+    workspace_id: string;
+    generation_id: string;
+    scope_hash: string;
+    target_kind: string;
+    purged_at: number;
+    actor_hash: string;
+    confirmation_hash: string;
+    fence_epoch: number;
+  }[];
+
+  for (const row of undelivered) {
+    if (row.ledger_seq <= currentFrontier) {
+      // Already committed: verify payload matches (lost ack) or fail closed on conflict.
+      const ledgerRow = db
+        .prepare(
+          "SELECT generation_id, scope_hash, target_kind, purged_at, actor_hash, confirmation_hash FROM team_deletion_ledger WHERE workspace_id = ? AND ledger_seq = ?",
+        )
+        .get(workspaceId, row.ledger_seq) as Record<string, unknown> | undefined;
+      if (
+        !ledgerRow ||
+        ledgerRow.generation_id !== row.generation_id ||
+        ledgerRow.scope_hash !== row.scope_hash ||
+        ledgerRow.target_kind !== row.target_kind ||
+        ledgerRow.purged_at !== row.purged_at ||
+        ledgerRow.actor_hash !== row.actor_hash ||
+        ledgerRow.confirmation_hash !== row.confirmation_hash
+      ) {
+        throw Object.assign(new Error("ledger_conflict"), { code: "ledger_conflict" });
+      }
+      db.prepare("UPDATE team_purge_outbox SET delivered_at = ?, fence_epoch = ? WHERE ledger_seq = ?").run(
+        options.nowMs,
+        options.adoptedEpoch,
+        row.ledger_seq,
+      );
+      continue;
+    }
+
+    // Genuinely uncommitted: must be strictly contiguous with committed_frontier_seq.
+    if (row.ledger_seq !== currentFrontier + 1) {
+      throw Object.assign(new Error("outbox_sequence_gap"), { code: "outbox_sequence_gap" });
+    }
+    db.prepare(
+      "INSERT INTO team_deletion_ledger (workspace_id, ledger_seq, generation_id, scope_hash, target_kind, purged_at, actor_hash, confirmation_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run(
+      row.workspace_id,
+      row.ledger_seq,
+      row.generation_id,
+      row.scope_hash,
+      row.target_kind,
+      row.purged_at,
+      row.actor_hash,
+      row.confirmation_hash,
+    );
+    currentFrontier = row.ledger_seq;
+    db.prepare("UPDATE team_deletion_frontier SET committed_frontier_seq = ? WHERE workspace_id = ?").run(
+      currentFrontier,
+      workspaceId,
+    );
+    db.prepare("UPDATE team_purge_outbox SET delivered_at = ?, fence_epoch = ? WHERE ledger_seq = ?").run(
+      options.nowMs,
+      options.adoptedEpoch,
+      row.ledger_seq,
+    );
+  }
+
+  advanceSqliteSequence(db, "team_purge_outbox", currentFrontier);
+  return currentFrontier;
 }
 
 function attemptCommitPurgeToLedger(db: DatabaseSync, workspaceId: string, seq: number, fenceEpoch: number) {
@@ -628,5 +765,167 @@ test("deletion recovery ADR SQLite contract model enforces restore exclusion, #5
     ).map((r) => r.generation_id);
     assert.deepEqual(after, [sc.recreatedAfterPurge.generationId]);
     scopeDb.close();
+  }
+
+  // 6. Populated outbox crash recovery: lost ack vs uncommitted seq=11, payload conflict, and aborted restore.
+  {
+    const pc = fixture.populatedOutboxRecoveryCase;
+    const recDb = createStagingDb();
+    recDb
+      .prepare(
+        "INSERT INTO team_deletion_frontier (workspace_id, oldest_retained_seq, committed_frontier_seq, restore_fence_epoch, restore_in_progress) VALUES (?, 1, ?, ?, 0)",
+      )
+      .run(fixture.workspaceId, pc.initialFrontierSeq, pc.initialEpoch);
+    // Independent ledger already contains seq 10 (lost ack); does NOT yet contain seq 11.
+    recDb
+      .prepare(
+        "INSERT INTO team_deletion_ledger (workspace_id, ledger_seq, generation_id, scope_hash, target_kind, purged_at, actor_hash, confirmation_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        pc.lostAckEntry.workspaceId,
+        pc.lostAckEntry.ledgerSeq,
+        pc.lostAckEntry.generationId,
+        pc.lostAckEntry.scopeHash,
+        pc.lostAckEntry.targetKind,
+        pc.lostAckEntry.purgedAt,
+        pc.lostAckEntry.actorHash,
+        pc.lostAckEntry.confirmationHash,
+      );
+    // Snapshot outbox contains BOTH seq 10 (delivered_at=NULL, lost ack) and seq 11 (delivered_at=NULL, uncommitted).
+    for (const entry of [pc.lostAckEntry, pc.uncommittedEntry]) {
+      recDb
+        .prepare(
+          "INSERT INTO team_purge_outbox (ledger_seq, workspace_id, generation_id, scope_hash, target_kind, purged_at, actor_hash, confirmation_hash, fence_epoch, delivered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        )
+        .run(
+          entry.ledgerSeq,
+          entry.workspaceId,
+          entry.generationId,
+          entry.scopeHash,
+          entry.targetKind,
+          entry.purgedAt,
+          entry.actorHash,
+          entry.confirmationHash,
+          entry.fenceEpoch,
+        );
+    }
+
+    const rId = "restore-outbox-1";
+    const excl = beginRestore(recDb, fixture.workspaceId, rId);
+    assert.equal(excl.fenceEpoch, 2);
+
+    // Direct stale retry of seq 11 at epoch 1 is still fenced.
+    assert.throws(
+      () => attemptCommitPurgeToLedger(recDb, fixture.workspaceId, pc.uncommittedEntry.ledgerSeq, pc.initialEpoch),
+      (err: any) => err.code === "stale_restore_epoch",
+    );
+
+    // Reconcile outbox under restore exclusion: seq 10 marked delivered (lost ack), seq 11 committed to ledger (F: 10->11).
+    const newFrontier = reconcileOutbox(recDb, fixture.workspaceId, {
+      restoreId: rId,
+      adoptedEpoch: excl.fenceEpoch,
+      nowMs: 1700000500000,
+    });
+    assert.equal(newFrontier, pc.expectedFrontierAfterReconcile);
+    const ackedCount = Number(
+      recDb.prepare("SELECT count(*) AS n FROM team_purge_outbox WHERE delivered_at IS NOT NULL").get()!.n,
+    );
+    assert.equal(ackedCount, 2);
+
+    // Cutover succeeds at updated frontier F' = 11.
+    cutoverRestore(recDb, fixture.workspaceId, rId, newFrontier);
+
+    // Next purge allocates AUTOINCREMENT = 12 (no skipped sequence, no out_of_order_seq) and commits cleanly.
+    const nextRes = recDb
+      .prepare(
+        "INSERT INTO team_purge_outbox (workspace_id, generation_id, scope_hash, target_kind, purged_at, actor_hash, confirmation_hash, fence_epoch, delivered_at) VALUES (?, ?, ?, 'topic_generation', 1700000600000, ?, ?, ?, NULL)",
+      )
+      .run(
+        fixture.workspaceId,
+        "gen-after-outbox-recovery-0000-4000-8000-000000000009",
+        pc.lostAckEntry.scopeHash,
+        pc.lostAckEntry.actorHash,
+        pc.lostAckEntry.confirmationHash,
+        excl.fenceEpoch,
+      );
+    assert.equal(Number(nextRes.lastInsertRowid), pc.expectedNextAllocatedSeq);
+    const finalFrontier = reconcileOutbox(recDb, fixture.workspaceId, {
+      adoptedEpoch: excl.fenceEpoch,
+      nowMs: 1700000600001,
+    });
+    assert.equal(finalFrontier, pc.expectedFrontierAfterNextPurge);
+    recDb.close();
+
+    // 6b. Lost-ack payload mismatch fails closed with ledger_conflict.
+    const badDb = createStagingDb();
+    badDb
+      .prepare(
+        "INSERT INTO team_deletion_frontier (workspace_id, oldest_retained_seq, committed_frontier_seq, restore_fence_epoch, restore_in_progress) VALUES (?, 1, 10, 1, 0)",
+      )
+      .run(fixture.workspaceId);
+    badDb
+      .prepare(
+        "INSERT INTO team_deletion_ledger (workspace_id, ledger_seq, generation_id, scope_hash, target_kind, purged_at, actor_hash, confirmation_hash) VALUES (?, 10, 'gen-real-ledger', ?, 'topic_generation', 1, ?, ?)",
+      )
+      .run(fixture.workspaceId, pc.lostAckEntry.scopeHash, pc.lostAckEntry.actorHash, pc.lostAckEntry.confirmationHash);
+    badDb
+      .prepare(
+        "INSERT INTO team_purge_outbox (ledger_seq, workspace_id, generation_id, scope_hash, target_kind, purged_at, actor_hash, confirmation_hash, fence_epoch, delivered_at) VALUES (10, ?, 'gen-diverged-writer', ?, 'topic_generation', 1, ?, ?, 1, NULL)",
+      )
+      .run(fixture.workspaceId, pc.lostAckEntry.scopeHash, pc.lostAckEntry.actorHash, pc.lostAckEntry.confirmationHash);
+    assert.throws(
+      () => reconcileOutbox(badDb, fixture.workspaceId, { adoptedEpoch: 1, nowMs: 2 }),
+      (err: any) => err.code === "ledger_conflict",
+    );
+    badDb.close();
+
+    // 6c. Aborted restore releases exclusion while keeping epoch bumped; live primary reconciles and resumes cleanly.
+    const abortDb = createStagingDb();
+    abortDb
+      .prepare(
+        "INSERT INTO team_deletion_frontier (workspace_id, oldest_retained_seq, committed_frontier_seq, restore_fence_epoch, restore_in_progress) VALUES (?, 1, 10, 1, 0)",
+      )
+      .run(fixture.workspaceId);
+    abortDb
+      .prepare(
+        "INSERT INTO team_purge_outbox (ledger_seq, workspace_id, generation_id, scope_hash, target_kind, purged_at, actor_hash, confirmation_hash, fence_epoch, delivered_at) VALUES (11, ?, ?, ?, 'topic_generation', 1, ?, ?, 1, NULL)",
+      )
+      .run(
+        fixture.workspaceId,
+        pc.uncommittedEntry.generationId,
+        pc.uncommittedEntry.scopeHash,
+        pc.uncommittedEntry.actorHash,
+        pc.uncommittedEntry.confirmationHash,
+      );
+    const abortedExcl = beginRestore(abortDb, fixture.workspaceId, "restore-abort-1");
+    abortRestore(abortDb, fixture.workspaceId, "restore-abort-1");
+    // Old-epoch retry remains fenced!
+    assert.throws(
+      () => attemptCommitPurgeToLedger(abortDb, fixture.workspaceId, 11, 1),
+      (err: any) => err.code === "stale_restore_epoch",
+    );
+    // Live primary adopts bumped epoch 2, reconciles uncommitted 11, and commits next purge 12.
+    const resumedFrontier = reconcileOutbox(abortDb, fixture.workspaceId, {
+      adoptedEpoch: abortedExcl.fenceEpoch,
+      nowMs: 1700000700000,
+    });
+    assert.equal(resumedFrontier, 11);
+    const afterResume = abortDb
+      .prepare(
+        "INSERT INTO team_purge_outbox (workspace_id, generation_id, scope_hash, target_kind, purged_at, actor_hash, confirmation_hash, fence_epoch, delivered_at) VALUES (?, 'gen-resumed-12', ?, 'topic_generation', 1700000800000, ?, ?, ?, NULL)",
+      )
+      .run(
+        fixture.workspaceId,
+        pc.uncommittedEntry.scopeHash,
+        pc.uncommittedEntry.actorHash,
+        pc.uncommittedEntry.confirmationHash,
+        abortedExcl.fenceEpoch,
+      );
+    assert.equal(Number(afterResume.lastInsertRowid), 12);
+    assert.equal(
+      reconcileOutbox(abortDb, fixture.workspaceId, { adoptedEpoch: abortedExcl.fenceEpoch, nowMs: 1700000800001 }),
+      12,
+    );
+    abortDb.close();
   }
 });

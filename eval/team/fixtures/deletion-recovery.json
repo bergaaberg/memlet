@@ -252,5 +252,34 @@
       "generationId": "gen-66666666-6666-4666-8666-666666666666",
       "topic": "ops/a"
     }
+  },
+  "populatedOutboxRecoveryCase": {
+    "initialFrontierSeq": 10,
+    "initialEpoch": 1,
+    "lostAckEntry": {
+      "ledgerSeq": 10,
+      "workspaceId": "ws-acme",
+      "generationId": "gen-77777777-7777-4777-8777-777777777777",
+      "scopeHash": "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce",
+      "targetKind": "topic_generation",
+      "purgedAt": 1700000050000,
+      "actorHash": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "confirmationHash": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+      "fenceEpoch": 1
+    },
+    "uncommittedEntry": {
+      "ledgerSeq": 11,
+      "workspaceId": "ws-acme",
+      "generationId": "gen-88888888-8888-4888-8888-888888888888",
+      "scopeHash": "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce",
+      "targetKind": "topic_generation",
+      "purgedAt": 1700000060000,
+      "actorHash": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "confirmationHash": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+      "fenceEpoch": 1
+    },
+    "expectedFrontierAfterReconcile": 11,
+    "expectedNextAllocatedSeq": 12,
+    "expectedFrontierAfterNextPurge": 12
   }
 }
