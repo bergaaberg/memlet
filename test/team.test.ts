@@ -272,7 +272,7 @@ test("pins, data framing, deterministic budgeting, duplicate keys and zero read 
       ),
     );
   }
-  const q = { ...query, scopes: ["team", key.scope, "team"] };
+  const q = { ...query, scopes: [key.scope, "team", key.scope] };
   db.exec("PRAGMA query_only=ON");
   const packet = c.search(q);
   assert.deepEqual(
@@ -316,6 +316,116 @@ test("unauthorized lexical hits cannot consume the candidate limit or disclose i
   db.exec("ALTER TABLE team_topics ADD COLUMN internal TEXT DEFAULT 'hidden'");
   const record = reader.get(key);
   for (const k of ["internal", "seq", "request", "ref", "sourceScope"]) assert.ok(!(k in record));
+  db.close();
+});
+
+test("scope precedence follows caller order for exact hits, lexical ties, pins and denied scopes", () => {
+  const { db, c } = setup(policy, [{ scope: "team", topic: key.topic }]);
+  const write = (scope: string, base: number, summary: string) =>
+    c.review(
+      approve(
+        c.propose({
+          ...draft,
+          scope,
+          base,
+          request: `${scope}-${base}`,
+          summary,
+          source: { scope, ref: "doc" },
+        }),
+      ),
+    );
+  const priv = write("private/ana", 0, "Private note.");
+  const teamHit = write("team", 0, "Cache for one day.");
+  write(key.scope, 0, "Cache for seven days.");
+  const projHit = write(key.scope, 1, "Cache for one hour.");
+
+  let revoked = false;
+  const reader = team(
+    db,
+    { actor: "reader", client: "local" },
+    {
+      allows: (_, scope, right) =>
+        right === "read" && ((scope === key.scope && !revoked) || scope === "team"),
+      evidence: () => true,
+    },
+    [{ scope: "team", topic: key.topic }],
+  );
+
+  // Project-first: lower-priority team pin must NOT reverse competing exact hits.
+  const projLimit2 = reader.search({ scopes: [key.scope, "team"], query: key.topic, limit: 2 });
+  assert.deepEqual(projLimit2.orientation, []);
+  assert.deepEqual(
+    projLimit2.results.map((h) => [h.scope, h.id]),
+    [
+      [key.scope, projHit.id],
+      ["team", teamHit.id],
+    ],
+  );
+  const projLimit1 = reader.search({ scopes: [key.scope, "team"], query: key.topic, limit: 1 });
+  assert.deepEqual(projLimit1.orientation, []);
+  assert.deepEqual(
+    projLimit1.results.map((h) => [h.scope, h.id]),
+    [[key.scope, projHit.id]],
+  );
+
+  // Team-first: team wins; pinned winner stays in orientation once and counts against limit.
+  const teamLimit2 = reader.search({ scopes: ["team", key.scope], query: key.topic, limit: 2 });
+  assert.deepEqual(
+    teamLimit2.orientation.map((h) => [h.scope, h.id]),
+    [["team", teamHit.id]],
+  );
+  assert.deepEqual(
+    teamLimit2.results.map((h) => [h.scope, h.id]),
+    [[key.scope, projHit.id]],
+  );
+  const teamLimit1 = reader.search({ scopes: ["team", key.scope], query: key.topic, limit: 1 });
+  assert.deepEqual(
+    teamLimit1.orientation.map((h) => h.id),
+    [teamHit.id],
+  );
+  assert.deepEqual(teamLimit1.results, []);
+
+  // Private-first (denied) and duplicate scopes leave the visible packet unchanged.
+  const withPrivate = reader.search({
+    scopes: ["private/ana", key.scope, "team", key.scope, "private/ana"],
+    query: key.topic,
+    limit: 2,
+  });
+  assert.deepEqual(withPrivate, projLimit2);
+  assert.ok(!withPrivate.prompt.includes(priv.id));
+
+  // Superseded revision never appears.
+  assert.deepEqual(reader.search({ scopes: [key.scope, "team"], query: "seven" }).results, []);
+
+  // Lexical score ties follow caller scope order (not alphabetical).
+  const unpinnedReader = team(
+    db,
+    { actor: "reader", client: "local" },
+    {
+      allows: (_, scope, right) =>
+        right === "read" && ((scope === key.scope && !revoked) || scope === "team"),
+      evidence: () => true,
+    },
+  );
+  const lexProjFirst = unpinnedReader.search({ scopes: [key.scope, "team"], query: "cache", limit: 2 });
+  assert.deepEqual(
+    lexProjFirst.results.map((h) => h.scope),
+    [key.scope, "team"],
+  );
+  const lexTeamFirst = unpinnedReader.search({ scopes: ["team", key.scope], query: "cache", limit: 1 });
+  assert.deepEqual(
+    lexTeamFirst.results.map((h) => h.scope),
+    ["team"],
+  );
+
+  // Revoking project leaves only team.
+  revoked = true;
+  const afterRevoke = reader.search({ scopes: [key.scope, "team"], query: key.topic, limit: 2 });
+  assert.deepEqual(
+    afterRevoke.orientation.map((h) => h.id),
+    [teamHit.id],
+  );
+  assert.deepEqual(afterRevoke.results, []);
   db.close();
 });
 

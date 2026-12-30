@@ -160,12 +160,38 @@ try {
   const obsolete = await reader.search({ scopes, query: "seven" });
   check(obsolete);
   assert.equal(obsolete.results.length, 0);
-  const tight = await reader.search({ scopes, query: topic, limit: 1 });
-  check(tight);
-  console.log(
-    "Exact topic with limit 1, team requested before project:",
-    tight.results.map((h) => h.scope),
+  const tightTeam = await reader.search({ scopes: ["team", scope], query: topic, limit: 1 });
+  check(tightTeam);
+  assert.deepEqual(
+    tightTeam.results.map((h) => h.id),
+    [org],
   );
+  const tightProject = await reader.search({ scopes: [scope, "team"], query: topic, limit: 1 });
+  check(tightProject);
+  assert.deepEqual(
+    tightProject.results.map((h) => h.id),
+    [current],
+  );
+  const bothTeamFirst = await reader.search({ scopes: ["team", scope], query: topic, limit: 2 });
+  check(bothTeamFirst);
+  assert.deepEqual(
+    bothTeamFirst.results.map((h) => [h.scope, h.id]),
+    [
+      ["team", org],
+      [scope, current],
+    ],
+  );
+  const bothProjectFirst = await reader.search({ scopes: [scope, "team"], query: topic, limit: 2 });
+  check(bothProjectFirst);
+  assert.deepEqual(
+    bothProjectFirst.results.map((h) => [h.scope, h.id]),
+    [
+      [scope, current],
+      ["team", org],
+    ],
+  );
+  const withDeniedPrivate = await reader.search({ scopes, query: topic, limit: 2 });
+  assert.deepEqual(withDeniedPrivate, bothTeamFirst);
   // Diagnostic: simulate a committed HTTP write whose response never reaches fetch.
   const author = { baseUrl, headers: { authorization: "Bearer fixture-author" } };
   const interrupted = teamHttpClient({
