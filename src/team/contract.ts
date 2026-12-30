@@ -15,7 +15,6 @@ export type Draft = Key & {
   kind: TopicKind;
   summary: string;
   source: Evidence;
-  observedSourceSeq?: number;
   expiresAt?: number;
 };
 export type Restore = Key & { request: string; base: number; revision: number };

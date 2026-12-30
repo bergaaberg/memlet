@@ -45,7 +45,7 @@ function toBinding(row) {
  */
 export function registerEvidence(db, input, options = {}) {
     checkBackend(db);
-    shape(input, "workspace scope alias sourceType repoId sourceId path sourceRev priorAlias");
+    shape(input, "workspace scope alias sourceType repoId sourceId path sourceRev priorAlias observedSourceSeq");
     const workspace = label(input.workspace);
     const scope = label(input.scope);
     const alias = label(input.alias);
@@ -80,6 +80,10 @@ export function registerEvidence(db, input, options = {}) {
         priorAlias = label(input.priorAlias);
         valid(priorAlias !== alias);
     }
+    let observedSourceSeq = null;
+    if (input.observedSourceSeq !== undefined && input.observedSourceSeq !== null) {
+        observedSourceSeq = integer(input.observedSourceSeq, 1);
+    }
     const now = options.now ?? Date.now;
     return atomic(db, true, () => {
         const existing = rows(db, "SELECT * FROM team_evidence_registry WHERE workspace=? AND scope=? AND alias=?", workspace, scope, alias)[0];
@@ -112,6 +116,12 @@ export function registerEvidence(db, input, options = {}) {
         db.prepare(`INSERT INTO team_evidence_registry
       (workspace, scope, alias, source_type, repo_id, source_id, path, source_rev, prior_alias, created)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(workspace, scope, alias, sourceType, repoId, sourceId, path, sourceRev, priorAlias, created);
+        if (observedSourceSeq !== null) {
+            const affectedKind = sourceType === "file" ? "procedure" : "working";
+            db.prepare(`INSERT INTO team_evidence_watermarks
+        (workspace, scope, alias, affected_kind, last_event_type, last_source_seq, retired, updated_at)
+        VALUES (?, ?, ?, ?, 'observed', ?, 0, ?)`).run(workspace, scope, alias, affectedKind, observedSourceSeq, created);
+        }
         return {
             workspace,
             scope,
@@ -123,6 +133,78 @@ export function registerEvidence(db, input, options = {}) {
             sourceRev,
             priorAlias,
             created,
+        };
+    });
+}
+/**
+ * Host-only observation watermark recorder for verified source sequences.
+ * Requires the explicit `automate` grant on the target scope. Never clears retirement or overwrites closing events.
+ */
+export function recordEvidenceObservation(db, identity, policy, input, options = {}) {
+    checkBackend(db);
+    const principal = Object.freeze({ actor: label(identity.actor), client: label(identity.client) });
+    shape(input, "workspace scope alias affectedKind sourceSeq");
+    const workspace = label(input.workspace);
+    const scope = label(input.scope);
+    if (policy.allows(principal, scope, "automate") !== true) {
+        throw new TeamError("missing");
+    }
+    const alias = label(input.alias);
+    const affectedKind = input.affectedKind;
+    valid(affectedKind === "working" || affectedKind === "procedure");
+    const sourceSeq = integer(input.sourceSeq, 1);
+    const now = options.now ?? Date.now;
+    return atomic(db, true, () => {
+        const reg = rows(db, "SELECT alias FROM team_evidence_registry WHERE workspace=? AND scope=? AND alias=?", workspace, scope, alias)[0];
+        if (!reg)
+            throw new TeamError("invalid");
+        const updatedAt = now();
+        const existing = rows(db, `SELECT last_event_type, last_source_seq, retired, updated_at
+      FROM team_evidence_watermarks
+      WHERE workspace=? AND scope=? AND alias=? AND affected_kind=?`, workspace, scope, alias, affectedKind)[0];
+        if (!existing) {
+            db.prepare(`INSERT INTO team_evidence_watermarks
+        (workspace, scope, alias, affected_kind, last_event_type, last_source_seq, retired, updated_at)
+        VALUES (?, ?, ?, ?, 'observed', ?, 0, ?)`).run(workspace, scope, alias, affectedKind, sourceSeq, updatedAt);
+            return {
+                workspace,
+                scope,
+                alias,
+                affectedKind,
+                lastEventType: "observed",
+                lastSourceSeq: sourceSeq,
+                retired: false,
+                updatedAt,
+            };
+        }
+        const closing = existing.last_event_type === "pr_merged" ||
+            existing.last_event_type === "issue_closed" ||
+            existing.last_event_type === "file_deleted" ||
+            existing.last_event_type === "file_renamed";
+        if (!closing && existing.retired === 0 && sourceSeq > existing.last_source_seq) {
+            db.prepare(`UPDATE team_evidence_watermarks
+        SET last_event_type='observed', last_source_seq=?, updated_at=?
+        WHERE workspace=? AND scope=? AND alias=? AND affected_kind=?`).run(sourceSeq, updatedAt, workspace, scope, alias, affectedKind);
+            return {
+                workspace,
+                scope,
+                alias,
+                affectedKind,
+                lastEventType: "observed",
+                lastSourceSeq: sourceSeq,
+                retired: false,
+                updatedAt,
+            };
+        }
+        return {
+            workspace,
+            scope,
+            alias,
+            affectedKind,
+            lastEventType: existing.last_event_type,
+            lastSourceSeq: existing.last_source_seq,
+            retired: existing.retired === 1,
+            updatedAt: existing.updated_at,
         };
     });
 }
@@ -144,6 +226,10 @@ export function applyTrackerEvent(db, identity, policy, event, options = {}) {
     valid(eventType === "issue_closed" || eventType === "pr_merged" || eventType === "reopened");
     shape(event.source, "sourceType repoId sourceId");
     valid(event.source.sourceType === "issue" || event.source.sourceType === "pr");
+    if (eventType === "issue_closed")
+        valid(event.source.sourceType === "issue");
+    if (eventType === "pr_merged")
+        valid(event.source.sourceType === "pr");
     const repoId = event.source.repoId;
     valid(typeof repoId === "string" && REPO_RE.test(repoId) && !looksSecret(repoId) && !hasCredentialPattern(repoId));
     const sourceId = event.source.sourceId;
@@ -215,7 +301,7 @@ export function applyTrackerEvent(db, identity, policy, event, options = {}) {
         }
         const outcomes = [];
         if (matchingAliases.size > 0) {
-            const currentRows = rows(db, "SELECT seq, generation_id, kind, revision, availability, ref FROM team_topics WHERE scope=? AND status='current' ORDER BY seq ASC", scope);
+            const currentRows = rows(db, "SELECT seq, generation_id, kind, revision, availability, ref, observed_source_seq FROM team_topics WHERE scope=? AND status='current' ORDER BY seq ASC", scope);
             for (const row of currentRows) {
                 const wm = rows(db, `SELECT effective_evidence_alias, effective_evidence_revision, last_source_seq
           FROM team_topic_watermarks
@@ -235,7 +321,7 @@ export function applyTrackerEvent(db, identity, policy, event, options = {}) {
                     });
                     continue;
                 }
-                const lastSeq = wm?.last_source_seq ?? 0;
+                const lastSeq = Math.max(wm?.last_source_seq ?? 0, row.observed_source_seq);
                 if (sequence <= lastSeq) {
                     outcomes.push({
                         generationId: row.generation_id,
@@ -457,7 +543,7 @@ export function applyFileEvent(db, identity, policy, event, options = {}) {
         }
         const outcomes = [];
         if (matchingMap.size > 0) {
-            const currentRows = rows(db, "SELECT seq, generation_id, kind, revision, availability, ref FROM team_topics WHERE scope=? AND status='current' ORDER BY seq ASC", scope);
+            const currentRows = rows(db, "SELECT seq, generation_id, kind, revision, availability, ref, observed_source_seq FROM team_topics WHERE scope=? AND status='current' ORDER BY seq ASC", scope);
             for (const row of currentRows) {
                 const wm = rows(db, `SELECT effective_evidence_alias, effective_evidence_revision, last_source_seq, last_verified_rev
           FROM team_topic_watermarks
@@ -477,7 +563,7 @@ export function applyFileEvent(db, identity, policy, event, options = {}) {
                     });
                     continue;
                 }
-                const lastSeq = wm?.last_source_seq ?? 0;
+                const lastSeq = Math.max(wm?.last_source_seq ?? 0, row.observed_source_seq);
                 const verifiedRev = wm?.last_verified_rev ?? matchingMap.get(effectiveAlias) ?? null;
                 let isStale = false;
                 if (ordering.mode === "source_seq") {
