@@ -278,6 +278,7 @@ function isRecordView(value: unknown): boolean {
       "reason",
       "reviewed",
       "status",
+      "expiresAt",
     ]) &&
     isString(value.scope) &&
     isString(value.topic) &&
@@ -297,7 +298,8 @@ function isRecordView(value: unknown): boolean {
     (value.reason === null || isString(value.reason)) &&
     (value.reviewed === null || isSafeInt(value.reviewed)) &&
     isString(value.status) &&
-    RECORD_STATUSES.has(value.status)
+    RECORD_STATUSES.has(value.status) &&
+    (value.expiresAt === undefined || (isSafeInt(value.expiresAt) && (value.expiresAt as number) > 0))
   );
 }
 

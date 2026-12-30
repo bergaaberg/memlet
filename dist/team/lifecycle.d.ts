@@ -109,6 +109,30 @@ export type LifecycleHistoryEntry = {
     observedAt: number;
     appliedAt: number;
 };
+export type ArchiveExpiredEpisodesInput = {
+    workspace: string;
+    scope: string;
+    batchId: string;
+    dryRun?: boolean;
+    batchSize?: number;
+    cursor?: number;
+    now?: number;
+};
+export type ArchiveExpiredEpisodesResult = {
+    dryRun: boolean;
+    workspace: string;
+    scope: string;
+    batchId: string;
+    status: "preview" | "processed" | "duplicate";
+    now: number;
+    eligibleIds: string[];
+    eligibleCount: number;
+    archivedIds: string[];
+    archivedCount: number;
+    retainedCount: number;
+    hasMore: boolean;
+    nextCursor: number | null;
+};
 export type TrackerEvent = {
     workspace: string;
     scope: string;
@@ -194,3 +218,8 @@ export declare function lifecycleHistory(db: TeamDatabase, identity: Principal, 
     topic: string;
     limit?: number;
 }): LifecycleHistoryEntry[];
+/**
+ * Explicit maintenance command for archiving expired temporary episodes in bounded resumable batches (#20).
+ * Uses an injected clock; never expires decisions, facts, procedures, or working memory.
+ */
+export declare function archiveExpiredEpisodes(db: TeamDatabase, identity: Principal, policy: Policy, input: ArchiveExpiredEpisodesInput, options?: LifecycleOptions): ArchiveExpiredEpisodesResult;

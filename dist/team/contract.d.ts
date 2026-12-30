@@ -23,6 +23,7 @@ export type Draft = Key & {
     kind: TopicKind;
     summary: string;
     source: Evidence;
+    expiresAt?: number;
 };
 export type Restore = Key & {
     request: string;
@@ -52,6 +53,7 @@ export type RecordView = Key & {
     reason: string | null;
     reviewed: number | null;
     status: "pending" | "rejected" | "current" | "superseded";
+    expiresAt?: number;
 };
 export type Context = {
     scopes: string[];

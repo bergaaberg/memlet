@@ -52,13 +52,14 @@ export function team(db, identity, policy, pins = []) {
             reason: row.reason,
             reviewed: row.reviewed,
             source: visible(sourceScope, ref) ? { scope: sourceScope, ref } : null,
+            ...(row.expires_at !== null ? { expiresAt: row.expires_at } : {}),
         };
     }
     const byId = (scope, id) => found(rows(db, "SELECT * FROM team_topics WHERE scope=? AND id=?", scope, recordId(id))[0]);
     const current = ({ scope, topic }) => rows(db, "SELECT * FROM team_topics WHERE scope=? AND topic=? AND status='current'", scope, topic)[0];
     // Also used by restore, within the caller's transaction.
     function submit(input, restoredFrom = null) {
-        shape(input, "scope topic summary kind source base request");
+        shape(input, "scope topic summary kind source base request expiresAt");
         key(input, "propose");
         const { scope, topic, kind, source } = input;
         shape(source, "scope ref");
@@ -67,6 +68,11 @@ export function team(db, identity, policy, pins = []) {
         if (!visible(scope, ref))
             throw new TeamError("missing");
         const request = requestKey(input.request), summary = prose(input.summary), base = integer(input.base);
+        let expiresAt = null;
+        if (input.expiresAt !== undefined) {
+            valid(kind === "episode");
+            expiresAt = integer(input.expiresAt, 1);
+        }
         const prior = rows(db, "SELECT * FROM team_topics WHERE scope=? AND author=? AND client=? AND request=?", scope, actor, client, request)[0];
         if (prior) {
             match(prior.topic === topic &&
@@ -74,7 +80,8 @@ export function team(db, identity, policy, pins = []) {
                 prior.ref === ref &&
                 prior.summary === summary &&
                 prior.base === base &&
-                prior.restoredFrom === restoredFrom);
+                prior.restoredFrom === restoredFrom &&
+                prior.expires_at === expiresAt);
             return view(prior);
         }
         const cur = current(input);
@@ -97,8 +104,8 @@ export function team(db, identity, policy, pins = []) {
         const generationId = cur?.generation_id ?? existingIncarnation?.generation_id ?? crypto.randomUUID();
         const baseAvailability = cur ? cur.availability : "active";
         db.prepare(`INSERT INTO team_topics
-      (id,generation_id,scope,topic,kind,summary,sourceScope,ref,author,client,request,created,base,restoredFrom,observed_source_seq,base_availability,status)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')`).run(id, generationId, scope, topic, kind, summary, scope, ref, actor, client, request, Date.now(), base, restoredFrom, observedSourceSeq, baseAvailability);
+      (id,generation_id,scope,topic,kind,summary,sourceScope,ref,author,client,request,created,base,restoredFrom,observed_source_seq,base_availability,expires_at,status)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')`).run(id, generationId, scope, topic, kind, summary, scope, ref, actor, client, request, Date.now(), base, restoredFrom, observedSourceSeq, baseAvailability, expiresAt);
         return view(byId(scope, id));
     }
     return {
