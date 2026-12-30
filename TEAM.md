@@ -158,6 +158,8 @@ Run `node eval/team/workflow-example.ts` after `pnpm build` for an offline two-c
 - `migrateDeletionLedger`, `relayPurgeOutbox`, `beginRestore`, `abortRestore`, `replayDeletionLedger`, and `cutoverRestore` implement contiguous frontier verification, durable restore-in-progress exclusion, lost-ack vs uncommitted outbox reconciliation, and `sqlite_sequence` advancement.
 - **Retention & physical limits:** Logical removal is immediate across reads, history, pending queues, exports, and rebuilt FTS indexes. SQLite maintenance (`optimize`, `PRAGMA secure_delete = ON`, `VACUUM`) only overwrites/compacts database pages and does **not** guarantee physical disk erasure on CoW filesystems, SSD wear-leveling blocks, WAL/journal remnants, OS caches, or historical backups. External source systems (PRs, issues, git commits) are unaffected.
 
+See [docs/team/OPERATIONS.md](docs/team/OPERATIONS.md) for the verified runtime/storage matrix, snapshot + deletion-ledger recovery runbook, downtime/rollback limits, and 10k-row WAL measurements (`node eval/team/verify-runtime.ts`).
+
 ## Contributor checkpoint
 
 1. Pick one unblocked story from [the epic](https://github.com/bergaaberg/memlet/issues/3). Keep transport code outside the embedded entry point. Bring changes to policy, schema, lifecycle or contract back for review.
