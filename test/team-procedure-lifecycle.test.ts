@@ -740,3 +740,121 @@ test("non-sequenced file changes (ambiguous and verified descendant) block pendi
   assert.equal(approved.availability, "active");
   db.close();
 });
+
+test("reverifyTopic carries replacement observedSourceSeq into effective watermark and rejects lower explicit seq across restart", () => {
+  const dir = mkdtempSync(join(tmpdir(), "memlet-rv-obs-"));
+  const file = join(dir, "team.sqlite");
+  try {
+    let db = new DatabaseSync(file);
+    db.exec("PRAGMA foreign_keys = ON;");
+    migrateTeam(db);
+    registerEvidence(db, {
+      workspace: WS,
+      scope: FERN,
+      alias: "file/obs-a",
+      sourceType: "file",
+      repoId: "gh:1001",
+      path: "docs/obs-a.md",
+      sourceRev: REV1,
+    });
+    seedTopic(db, {
+      topic: "ops/obs-rv",
+      kind: "procedure",
+      summary: "Procedure replaced with higher observed sequence.",
+      ref: "file/obs-a",
+      request: "obs-1",
+    });
+    applyFileEvent(db, bot, autoOnly, {
+      workspace: WS,
+      scope: FERN,
+      eventId: "evt-obs-del",
+      eventType: "file_deleted",
+      source: { repoId: "gh:1001", path: "docs/obs-a.md" },
+      ordering: { mode: "source_seq", sequence: 10 },
+      observedAt: 700,
+    });
+
+    registerEvidence(db, {
+      workspace: WS,
+      scope: FERN,
+      alias: "file/obs-b",
+      sourceType: "file",
+      repoId: "gh:1001",
+      path: "docs/obs-b.md",
+      sourceRev: REV2,
+      observedSourceSeq: 30,
+    });
+
+    const eventsBefore = Number(db.prepare("SELECT count(*) AS n FROM team_lifecycle_events").get()!.n);
+
+    // Explicit verifiedSourceSeq below replacement's trusted observation (25 < 30) must conflict with zero writes.
+    assert.throws(
+      () =>
+        reverifyTopic(db, mod, reviewerOnly, {
+          workspace: WS,
+          scope: FERN,
+          topic: "ops/obs-rv",
+          eventId: "evt-obs-low",
+          expectedRevision: 1,
+          freshEvidenceAlias: "file/obs-b",
+          verifiedSourceSeq: 25,
+          observedAt: 701,
+        }),
+      isErr("conflict"),
+    );
+    assert.equal(Number(db.prepare("SELECT count(*) AS n FROM team_lifecycle_events").get()!.n), eventsBefore);
+    assert.equal(team(db, writer, full).history({ scope: FERN, topic: "ops/obs-rv" })[0]!.availability, "needs_review");
+
+    // Reverify omitting optional verifiedSourceSeq — must carry file/obs-b's trusted observedSourceSeq=30.
+    const rv = reverifyTopic(db, mod, reviewerOnly, {
+      workspace: WS,
+      scope: FERN,
+      topic: "ops/obs-rv",
+      eventId: "evt-obs-ok",
+      expectedRevision: 1,
+      freshEvidenceAlias: "file/obs-b",
+      observedAt: 702,
+    });
+    assert.equal(rv.availability, "active");
+    db.close();
+
+    // Restart SQLite and verify late sequence 20 is stale while sequence 31 withdraws the procedure.
+    db = new DatabaseSync(file);
+    db.exec("PRAGMA foreign_keys = ON;");
+    const late = applyFileEvent(db, bot, autoOnly, {
+      workspace: WS,
+      scope: FERN,
+      eventId: "evt-obs-20",
+      eventType: "file_changed",
+      source: { repoId: "gh:1001", path: "docs/obs-b.md" },
+      ordering: { mode: "source_seq", sequence: 20 },
+      observedAt: 703,
+    });
+    assert.equal(late.outcomes[0]?.outcome, "stale");
+    const reader = team(db, writer, full);
+    for (const rebuild of [false, true]) {
+      if (rebuild) rebuildTeamIndex(db);
+      assert.equal(reader.get({ scope: FERN, topic: "ops/obs-rv" }).availability, "active");
+      assert.equal(reader.search({ scopes: [FERN], query: "observed" }).results.length, 1);
+    }
+
+    const newer = applyFileEvent(db, bot, autoOnly, {
+      workspace: WS,
+      scope: FERN,
+      eventId: "evt-obs-31",
+      eventType: "file_changed",
+      source: { repoId: "gh:1001", path: "docs/obs-b.md" },
+      ordering: { mode: "source_seq", sequence: 31 },
+      observedAt: 704,
+    });
+    assert.equal(newer.outcomes[0]?.outcome, "needs_review");
+    for (const rebuild of [false, true]) {
+      if (rebuild) rebuildTeamIndex(db);
+      assert.throws(() => reader.get({ scope: FERN, topic: "ops/obs-rv" }), isErr("missing"));
+      assert.equal(reader.search({ scopes: [FERN], query: "observed" }).results.length, 0);
+    }
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1333,6 +1333,7 @@ export function reverifyTopic(
 
     const affectedKind =
       current.kind === "procedure" ? "procedure" : current.kind === "working" ? "working" : null;
+    let trustedObservedSeq = 0;
     if (affectedKind !== null) {
       const evWm = rows<{
         retired: number;
@@ -1359,13 +1360,14 @@ export function reverifyTopic(
         ) {
           throw new TeamError("conflict");
         }
-        if (
-          evWm.last_event_type !== "observed" &&
-          (verifiedSourceSeq === undefined
-            ? evWm.last_source_seq > 0
-            : verifiedSourceSeq < evWm.last_source_seq)
-        ) {
+        if (verifiedSourceSeq !== undefined && verifiedSourceSeq < evWm.last_source_seq) {
           throw new TeamError("conflict");
+        }
+        if (evWm.last_event_type !== "observed" && verifiedSourceSeq === undefined && evWm.last_source_seq > 0) {
+          throw new TeamError("conflict");
+        }
+        if (evWm.last_event_type === "observed") {
+          trustedObservedSeq = evWm.last_source_seq;
         }
       }
     }
@@ -1373,8 +1375,8 @@ export function reverifyTopic(
     const appliedAt = now();
     db.prepare("UPDATE team_topics SET availability='active' WHERE seq=?").run(current.seq);
 
-    // Persist revision-scoped effective verified alias without rewriting historical ref/author/reviewer.
-    const nextSeq = verifiedSourceSeq !== undefined ? Math.max(wm?.last_source_seq ?? 0, verifiedSourceSeq) : (wm?.last_source_seq ?? 0);
+    // Persist revision-scoped effective verified alias and trusted observation sequence without rewriting historical ref/author/reviewer.
+    const nextSeq = Math.max(wm?.last_source_seq ?? 0, trustedObservedSeq, verifiedSourceSeq ?? 0);
     if (wm) {
       db.prepare(
         `UPDATE team_topic_watermarks
