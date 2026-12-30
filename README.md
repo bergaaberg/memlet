@@ -6,6 +6,8 @@ changed after each conversation by a cheap model whose every proposal is checked
 
 Built for [Dovre](https://dovre.dev) and lightweight SQLite/Cloudflare Workers assistants.
 
+For shared engineering decisions across clients, see the optional [Memlet Team](TEAM.md) entry point. Its first backend is Node SQLite with FTS5.
+
 ## The idea
 
 - **Small enough to read whole.** A full scope of 100 memories goes into the prompt behind
