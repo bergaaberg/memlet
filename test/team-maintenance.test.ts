@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -13,7 +13,7 @@ import {
   type Principal,
   type Right,
 } from "../src/team/index.ts";
-import { applyFileEvent, registerEvidence, reverifyTopic } from "../src/team/lifecycle.ts";
+import { applyFileEvent, archiveExpiredEpisodes, registerEvidence, reverifyTopic } from "../src/team/lifecycle.ts";
 import {
   abortRestore,
   beginRestore,
@@ -571,6 +571,201 @@ test("purgeKnowledge binds retries to requestId and generation set across restar
     assert.deepEqual(retryScope.generations, firstScopePurge.generations);
     assert.equal(team(db, writer, full).get({ scope: FERN, topic: "ops/fresh" }).id, freshAfterScope.id);
     db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("consumed expiry batchId survives live purge and ledger replay across restart without archiving replacements", () => {
+  const dir = mkdtempSync(join(tmpdir(), "memlet-exp-purge-"));
+  const liveFile = join(dir, "live.sqlite");
+  const primaryFile = join(dir, "primary.sqlite");
+  const stagingFile = join(dir, "staging.sqlite");
+  const ledgerFile = join(dir, "ledger.sqlite");
+  try {
+    // Part A: live purge + restart.
+    let db = new DatabaseSync(liveFile);
+    db.exec("PRAGMA foreign_keys = ON;");
+    migrateTeam(db);
+    const w = team(db, writer, full);
+    const r = team(db, mod, full);
+
+    const ep1 = r.review({
+      scope: FERN,
+      id: w.propose({ scope: FERN, topic: "ep/purge-1", kind: "episode", summary: "First due episode.", source: { scope: FERN, ref: "doc/ep1" }, base: 0, request: "ep1", expiresAt: 100 }).id,
+      base: 0,
+      action: "approve",
+      reason: "ok",
+    });
+    const ep2 = r.review({
+      scope: FERN,
+      id: w.propose({ scope: FERN, topic: "ep/other-2", kind: "episode", summary: "Second due episode.", source: { scope: FERN, ref: "doc/ep2" }, base: 0, request: "ep2", expiresAt: 100 }).id,
+      base: 0,
+      action: "approve",
+      reason: "ok",
+    });
+
+    const first = archiveExpiredEpisodes(db, bot, full, {
+      workspace: WS,
+      scope: FERN,
+      batchId: "b-live-purge",
+      batchSize: 1,
+      cursor: 0,
+      now: 150,
+    });
+    assert.deepEqual(first.archivedIds, [ep1.id]);
+
+    purgeKnowledge(db, admin, adminFernOnly, {
+      workspace: WS,
+      scope: FERN,
+      requestId: "req-ep-purge",
+      target: { kind: "topic", topic: "ep/purge-1" },
+      confirmation: `purge:${FERN}:ep/purge-1`,
+    });
+
+    // Parent lifecycle event is purged while non-content batch deduplication row remains.
+    assert.equal(
+      Number(db.prepare("SELECT count(*) AS n FROM team_lifecycle_events WHERE event_id='b-live-purge'").get()!.n),
+      0,
+    );
+    assert.equal(
+      Number(db.prepare("SELECT count(*) AS n FROM team_expiry_batches WHERE batch_id='b-live-purge'").get()!.n),
+      1,
+    );
+
+    // Recreate ep/purge-1 with an eligible expiry.
+    const recreated = r.review({
+      scope: FERN,
+      id: w.propose({ scope: FERN, topic: "ep/purge-1", kind: "episode", summary: "Recreated due episode.", source: { scope: FERN, ref: "doc/ep1-new" }, base: 0, request: "ep1-new", expiresAt: 100 }).id,
+      base: 0,
+      action: "approve",
+      reason: "ok",
+    });
+    db.close();
+
+    // Restart and retry identical batchId/cutoff/cursor.
+    db = new DatabaseSync(liveFile);
+    db.exec("PRAGMA foreign_keys = ON;");
+    const retry = archiveExpiredEpisodes(db, bot, full, {
+      workspace: WS,
+      scope: FERN,
+      batchId: "b-live-purge",
+      batchSize: 1,
+      cursor: 0,
+      now: 150,
+    });
+    assert.equal(retry.status, "duplicate");
+    assert.deepEqual(retry.archivedIds, []);
+    assert.deepEqual(retry.eligibleIds, []);
+    assert.equal(retry.archivedCount, 0);
+    assert.equal(retry.eligibleCount, 0);
+    assert.ok(!JSON.stringify(retry).includes(ep1.id));
+
+    const reader = team(db, writer, full);
+    assert.equal(reader.get({ scope: FERN, topic: "ep/purge-1" }).id, recreated.id);
+    assert.equal(reader.get({ scope: FERN, topic: "ep/other-2" }).id, ep2.id);
+
+    // Mismatched now or cursor on consumed batchId conflicts.
+    assert.throws(
+      () => archiveExpiredEpisodes(db, bot, full, { workspace: WS, scope: FERN, batchId: "b-live-purge", batchSize: 1, cursor: 0, now: 151 }),
+      isTeamErr("conflict"),
+    );
+    assert.throws(
+      () => archiveExpiredEpisodes(db, bot, full, { workspace: WS, scope: FERN, batchId: "b-live-purge", batchSize: 1, cursor: 1, now: 150 }),
+      isTeamErr("conflict"),
+    );
+    db.close();
+
+    // Part B: ledger replay + restart.
+    let primary = new DatabaseSync(primaryFile);
+    primary.exec("PRAGMA foreign_keys = ON;");
+    migrateTeam(primary);
+    const pw = team(primary, writer, full);
+    const pr = team(primary, mod, full);
+
+    const rep1 = pr.review({
+      scope: FERN,
+      id: pw.propose({ scope: FERN, topic: "ep/rep-1", kind: "episode", summary: "Replay purge target.", source: { scope: FERN, ref: "doc/r1" }, base: 0, request: "r1", expiresAt: 100 }).id,
+      base: 0,
+      action: "approve",
+      reason: "ok",
+    });
+    const rep2 = pr.review({
+      scope: FERN,
+      id: pw.propose({ scope: FERN, topic: "ep/rep-2", kind: "episode", summary: "Replay bystander.", source: { scope: FERN, ref: "doc/r2" }, base: 0, request: "r2", expiresAt: 100 }).id,
+      base: 0,
+      action: "approve",
+      reason: "ok",
+    });
+    const firstRep = archiveExpiredEpisodes(primary, bot, full, {
+      workspace: WS,
+      scope: FERN,
+      batchId: "b-replay-purge",
+      batchSize: 1,
+      cursor: 0,
+      now: 150,
+    });
+    assert.deepEqual(firstRep.archivedIds, [rep1.id]);
+    primary.close();
+
+    // Take backup snapshot before purge.
+    copyFileSync(primaryFile, stagingFile);
+
+    // Purge rep1 on primary and relay tombstone to independent ledger.
+    primary = new DatabaseSync(primaryFile);
+    primary.exec("PRAGMA foreign_keys = ON;");
+    const ledger = new DatabaseSync(ledgerFile);
+    migrateDeletionLedger(ledger);
+    purgeKnowledge(primary, admin, adminFernOnly, {
+      workspace: WS,
+      scope: FERN,
+      requestId: "req-rep-purge",
+      target: { kind: "topic", topic: "ep/rep-1" },
+      confirmation: `purge:${FERN}:ep/rep-1`,
+    });
+    relayPurgeOutbox(primary, ledger, WS);
+    primary.close();
+
+    // Restore staging snapshot and replay deletion ledger.
+    let staging = new DatabaseSync(stagingFile);
+    staging.exec("PRAGMA foreign_keys = ON;");
+    const handle = beginRestore(ledger, WS, "r-exp-replay");
+    const replayed = replayDeletionLedger(staging, ledger, handle, 0);
+    cutoverRestore(ledger, handle, replayed.finalFrontierSeq);
+
+    // Recreate ep/rep-1 with eligible expiry on restored staging DB.
+    const sw = team(staging, writer, full);
+    const sr = team(staging, mod, full);
+    const rep1Recreated = sr.review({
+      scope: FERN,
+      id: sw.propose({ scope: FERN, topic: "ep/rep-1", kind: "episode", summary: "Recreated on staging.", source: { scope: FERN, ref: "doc/r1-new" }, base: 0, request: "r1-new", expiresAt: 100 }).id,
+      base: 0,
+      action: "approve",
+      reason: "ok",
+    });
+    staging.close();
+
+    // Restart staging DB and retry consumed batchId.
+    staging = new DatabaseSync(stagingFile);
+    staging.exec("PRAGMA foreign_keys = ON;");
+    const retryRep = archiveExpiredEpisodes(staging, bot, full, {
+      workspace: WS,
+      scope: FERN,
+      batchId: "b-replay-purge",
+      batchSize: 1,
+      cursor: 0,
+      now: 150,
+    });
+    assert.equal(retryRep.status, "duplicate");
+    assert.deepEqual(retryRep.archivedIds, []);
+    assert.ok(!JSON.stringify(retryRep).includes(rep1.id));
+
+    const sReader = team(staging, writer, full);
+    assert.equal(sReader.get({ scope: FERN, topic: "ep/rep-1" }).id, rep1Recreated.id);
+    assert.equal(sReader.get({ scope: FERN, topic: "ep/rep-2" }).id, rep2.id);
+
+    staging.close();
+    ledger.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
