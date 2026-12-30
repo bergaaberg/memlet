@@ -19,6 +19,10 @@
     "./team": {
       "types": "./dist/team/index.d.ts",
       "default": "./dist/team/index.js"
+    },
+    "./team/http": {
+      "types": "./dist/team/http.d.ts",
+      "default": "./dist/team/http.js"
     }
   },
   "files": [
