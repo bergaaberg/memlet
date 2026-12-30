@@ -39,6 +39,10 @@
     "./team/lifecycle": {
       "types": "./dist/team/lifecycle.d.ts",
       "default": "./dist/team/lifecycle.js"
+    },
+    "./team/maintenance": {
+      "types": "./dist/team/maintenance.d.ts",
+      "default": "./dist/team/maintenance.js"
     }
   },
   "bin": {

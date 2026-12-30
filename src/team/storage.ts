@@ -140,6 +140,19 @@ CREATE TABLE IF NOT EXISTS team_evidence_watermarks (
   retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0, 1)),
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (workspace, scope, alias, affected_kind)
+);
+
+CREATE TABLE IF NOT EXISTS team_purge_outbox (
+  ledger_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  workspace_id TEXT NOT NULL,
+  generation_id TEXT NOT NULL UNIQUE,
+  scope_hash TEXT NOT NULL,
+  target_kind TEXT NOT NULL CHECK(target_kind IN ('topic_generation', 'scope')),
+  purged_at INTEGER NOT NULL,
+  actor_hash TEXT NOT NULL,
+  confirmation_hash TEXT NOT NULL,
+  fence_epoch INTEGER NOT NULL,
+  delivered_at INTEGER
 );`;
 
 const generationTriggers = `

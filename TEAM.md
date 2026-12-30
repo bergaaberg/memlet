@@ -149,6 +149,15 @@ Run `node eval/team/workflow-example.ts` after `pnpm build` for an offline two-c
 - `reverifyTopic(db, identity, policy, input, options?)` is a separate human reviewer operation (`read` + `approve` + `policy.evidence`; automation-only denied) that restores a `needs_review`/`invalidated` topic against a registered fresh alias without rewriting historical provenance. `lifecycleHistory(...)` returns the append-only trigger and reviewer trail (redacting unauthorized aliases).
 - `archiveExpiredEpisodes(db, identity, policy, input, options?)` requires `automate` and archives temporary `episode` records whose explicit `expiresAt <= now` in bounded resumable batches (with `dryRun` support and injected clock). Decisions, facts, procedures, and working memory never accept `expiresAt` or expire by age.
 
+## Privileged export, purge & deletion recovery (`memlet/team/maintenance`)
+
+`memlet/team/maintenance` (`src/team/maintenance.ts`) is host-only (`read` + `admin` on the target scope, never exposed over HTTP, CLI, or MCP) and implements `docs/team/ADR-deletion-recovery.md`:
+
+- `exportScope(db, identity, policy, { workspace, scope })` produces a versioned (`version: 1`) read-only snapshot of authorized records and provenance, redacting inaccessible evidence (`source: null`, omitted registry entries).
+- `purgeKnowledge(db, identity, policy, { workspace, scope, target, confirmation, dryRun? })` requires exact confirmation (`purge:<scope>:<topic>` or `purge:<scope>`). Deletes matching `team_topics`, `team_lifecycle_outcomes`, `team_topic_watermarks`, orphaned `team_lifecycle_events`, orphaned `team_evidence_watermarks`, and unreferenced `team_evidence_registry` entries leaf-first (FK-safe across rename chains), enqueueing opaque hashed tombstones (`scope_hash`, `actor_hash`, `confirmation_hash`) in `team_purge_outbox`. Scope-wide purges enumerate existing `generation_id`s so topics recreated later survive replay.
+- `migrateDeletionLedger`, `relayPurgeOutbox`, `beginRestore`, `abortRestore`, `replayDeletionLedger`, and `cutoverRestore` implement contiguous frontier verification, durable restore-in-progress exclusion, lost-ack vs uncommitted outbox reconciliation, and `sqlite_sequence` advancement.
+- **Retention & physical limits:** Logical removal is immediate across reads, history, pending queues, exports, and rebuilt FTS indexes. SQLite maintenance (`optimize`, `PRAGMA secure_delete = ON`, `VACUUM`) only overwrites/compacts database pages and does **not** guarantee physical disk erasure on CoW filesystems, SSD wear-leveling blocks, WAL/journal remnants, OS caches, or historical backups. External source systems (PRs, issues, git commits) are unaffected.
+
 ## Contributor checkpoint
 
 1. Pick one unblocked story from [the epic](https://github.com/bergaaberg/memlet/issues/3). Keep transport code outside the embedded entry point. Bring changes to policy, schema, lifecycle or contract back for review.
