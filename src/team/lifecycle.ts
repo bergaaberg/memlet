@@ -1333,6 +1333,7 @@ export function reverifyTopic(
 
     const affectedKind =
       current.kind === "procedure" ? "procedure" : current.kind === "working" ? "working" : null;
+    let trustedObservedSeq = 0;
     if (affectedKind !== null) {
       const evWm = rows<{
         retired: number;
@@ -1359,13 +1360,14 @@ export function reverifyTopic(
         ) {
           throw new TeamError("conflict");
         }
-        if (
-          evWm.last_event_type !== "observed" &&
-          (verifiedSourceSeq === undefined
-            ? evWm.last_source_seq > 0
-            : verifiedSourceSeq < evWm.last_source_seq)
-        ) {
+        if (verifiedSourceSeq !== undefined && verifiedSourceSeq < evWm.last_source_seq) {
           throw new TeamError("conflict");
+        }
+        if (evWm.last_event_type !== "observed" && verifiedSourceSeq === undefined && evWm.last_source_seq > 0) {
+          throw new TeamError("conflict");
+        }
+        if (evWm.last_event_type === "observed") {
+          trustedObservedSeq = evWm.last_source_seq;
         }
       }
     }
@@ -1373,8 +1375,8 @@ export function reverifyTopic(
     const appliedAt = now();
     db.prepare("UPDATE team_topics SET availability='active' WHERE seq=?").run(current.seq);
 
-    // Persist revision-scoped effective verified alias without rewriting historical ref/author/reviewer.
-    const nextSeq = verifiedSourceSeq !== undefined ? Math.max(wm?.last_source_seq ?? 0, verifiedSourceSeq) : (wm?.last_source_seq ?? 0);
+    // Persist revision-scoped effective verified alias and trusted observation sequence without rewriting historical ref/author/reviewer.
+    const nextSeq = Math.max(wm?.last_source_seq ?? 0, trustedObservedSeq, verifiedSourceSeq ?? 0);
     if (wm) {
       db.prepare(
         `UPDATE team_topic_watermarks
@@ -1567,32 +1569,23 @@ export function archiveExpiredEpisodes(
   );
 
   const result = atomic(db, true, (): ArchiveExpiredEpisodesResult => {
-    const existing = rows<{ payload_hash: string; applied_at: number }>(
+    const existingBatch = rows<{
+      payload_hash: string;
+      cutoff_now: number;
+      retained_count: number;
+      has_more: number;
+      next_cursor: number | null;
+    }>(
       db,
-      "SELECT payload_hash, applied_at FROM team_lifecycle_events WHERE workspace=? AND scope=? AND event_id=?",
+      `SELECT payload_hash, cutoff_now, retained_count, has_more, next_cursor
+      FROM team_expiry_batches
+      WHERE workspace=? AND scope=? AND batch_id=?`,
       workspace,
       scope,
       batchId,
     )[0];
-    if (existing) {
-      if (existing.payload_hash !== payloadHash) {
-        throw new TeamError("conflict");
-      }
-      const meta = rows<{
-        cutoff_now: number;
-        retained_count: number;
-        has_more: number;
-        next_cursor: number | null;
-      }>(
-        db,
-        `SELECT cutoff_now, retained_count, has_more, next_cursor
-        FROM team_expiry_batches
-        WHERE workspace=? AND scope=? AND batch_id=?`,
-        workspace,
-        scope,
-        batchId,
-      )[0];
-      if (!meta) {
+    if (existingBatch) {
+      if (existingBatch.payload_hash !== payloadHash) {
         throw new TeamError("conflict");
       }
       const priorIds = rows<{ id: string }>(
@@ -1611,15 +1604,26 @@ export function archiveExpiredEpisodes(
         scope,
         batchId,
         status: "duplicate",
-        now: meta.cutoff_now,
+        now: existingBatch.cutoff_now,
         eligibleIds: priorIds,
         eligibleCount: priorIds.length,
         archivedIds: priorIds,
         archivedCount: priorIds.length,
-        retainedCount: meta.retained_count,
-        hasMore: meta.has_more === 1,
-        nextCursor: meta.next_cursor,
+        retainedCount: existingBatch.retained_count,
+        hasMore: existingBatch.has_more === 1,
+        nextCursor: existingBatch.next_cursor,
       };
+    }
+
+    const existingEvent = rows<{ payload_hash: string }>(
+      db,
+      "SELECT payload_hash FROM team_lifecycle_events WHERE workspace=? AND scope=? AND event_id=?",
+      workspace,
+      scope,
+      batchId,
+    )[0];
+    if (existingEvent) {
+      throw new TeamError("conflict");
     }
 
     const cutoffNow = explicitNow ?? integer((options.now ?? Date.now)(), 0);
@@ -1669,9 +1673,9 @@ export function archiveExpiredEpisodes(
 
     db.prepare(
       `INSERT INTO team_expiry_batches
-      (workspace, scope, batch_id, cutoff_now, retained_count, has_more, next_cursor)
-      VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    ).run(workspace, scope, batchId, cutoffNow, retained!.n, hasMore ? 1 : 0, nextCursor);
+      (workspace, scope, batch_id, payload_hash, cutoff_now, retained_count, has_more, next_cursor)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(workspace, scope, batchId, payloadHash, cutoffNow, retained!.n, hasMore ? 1 : 0, nextCursor);
 
     const ids = batch.map((r) => r.id);
     return {
