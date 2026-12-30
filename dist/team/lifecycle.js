@@ -159,7 +159,7 @@ export function recordEvidenceObservation(db, identity, policy, input, options =
         if (!reg)
             throw new TeamError("invalid");
         const updatedAt = now();
-        const existing = rows(db, `SELECT last_event_type, last_source_seq, retired, updated_at
+        const existing = rows(db, `SELECT last_event_type, last_source_seq, retired, non_seq_dirty, updated_at
       FROM team_evidence_watermarks
       WHERE workspace=? AND scope=? AND alias=? AND affected_kind=?`, workspace, scope, alias, affectedKind)[0];
         if (!existing) {
@@ -181,7 +181,7 @@ export function recordEvidenceObservation(db, identity, policy, input, options =
             existing.last_event_type === "issue_closed" ||
             existing.last_event_type === "file_deleted" ||
             existing.last_event_type === "file_renamed";
-        if (!closing && existing.retired === 0 && sourceSeq > existing.last_source_seq) {
+        if (!closing && existing.retired === 0 && existing.non_seq_dirty === 0 && sourceSeq > existing.last_source_seq) {
             db.prepare(`UPDATE team_evidence_watermarks
         SET last_event_type='observed', last_source_seq=?, updated_at=?
         WHERE workspace=? AND scope=? AND alias=? AND affected_kind=?`).run(sourceSeq, updatedAt, workspace, scope, alias, affectedKind);
@@ -521,24 +521,36 @@ export function applyFileEvent(db, identity, policy, event, options = {}) {
             }
         }
         // Update kind- and ordering-scoped evidence watermarks even when zero current rows exist yet.
-        // Advance (last_event_type, last_source_seq) together only when eventSeq > last_source_seq; keep retirement sticky.
-        for (const alias of matchingMap.keys()) {
-            const curWm = rows(db, `SELECT last_source_seq, retired FROM team_evidence_watermarks
-        WHERE workspace=? AND scope=? AND alias=? AND affected_kind='procedure'`, workspace, scope, alias)[0];
+        // Advance (last_event_type, last_source_seq) together only when eventSeq > last_source_seq; keep retirement and non-sequenced dirtiness sticky.
+        for (const b of matchedBindings) {
+            const isNonSeqChange = ordering.mode === "ambiguous"
+                ? true
+                : ordering.mode === "git_ancestry"
+                    ? !(ordering.rev === b.source_rev ||
+                        (ordering.supersedesRev === b.source_rev && ordering.relation === "event_is_older_ancestor"))
+                    : false;
+            const curWm = rows(db, `SELECT last_source_seq, retired, non_seq_dirty FROM team_evidence_watermarks
+        WHERE workspace=? AND scope=? AND alias=? AND affected_kind='procedure'`, workspace, scope, b.alias)[0];
             if (!curWm) {
-                db.prepare(`INSERT INTO team_evidence_watermarks
-          (workspace, scope, alias, affected_kind, last_event_type, last_source_seq, retired, updated_at)
-          VALUES (?, ?, ?, 'procedure', ?, ?, ?, ?)`).run(workspace, scope, alias, eventType, eventSeq ?? 0, isRetirement ? 1 : 0, appliedAt);
+                if (eventSeq !== null || isRetirement || isNonSeqChange) {
+                    db.prepare(`INSERT INTO team_evidence_watermarks
+            (workspace, scope, alias, affected_kind, last_event_type, last_source_seq, retired, non_seq_dirty, updated_at)
+            VALUES (?, ?, ?, 'procedure', ?, ?, ?, ?, ?)`).run(workspace, scope, b.alias, eventType, eventSeq ?? 0, isRetirement ? 1 : 0, isNonSeqChange ? 1 : 0, appliedAt);
+                }
             }
-            else if (eventSeq !== null && eventSeq > curWm.last_source_seq) {
-                db.prepare(`UPDATE team_evidence_watermarks
-          SET last_event_type=?, last_source_seq=?, retired=?, updated_at=?
-          WHERE workspace=? AND scope=? AND alias=? AND affected_kind='procedure'`).run(eventType, eventSeq, curWm.retired === 1 || isRetirement ? 1 : 0, appliedAt, workspace, scope, alias);
-            }
-            else if (isRetirement && curWm.retired !== 1) {
-                db.prepare(`UPDATE team_evidence_watermarks
-          SET retired=1, updated_at=?
-          WHERE workspace=? AND scope=? AND alias=? AND affected_kind='procedure'`).run(appliedAt, workspace, scope, alias);
+            else {
+                const nextRetired = curWm.retired === 1 || isRetirement ? 1 : 0;
+                const nextDirty = curWm.non_seq_dirty === 1 || isNonSeqChange ? 1 : 0;
+                if (eventSeq !== null && eventSeq > curWm.last_source_seq) {
+                    db.prepare(`UPDATE team_evidence_watermarks
+            SET last_event_type=?, last_source_seq=?, retired=?, non_seq_dirty=?, updated_at=?
+            WHERE workspace=? AND scope=? AND alias=? AND affected_kind='procedure'`).run(eventType, eventSeq, nextRetired, nextDirty, appliedAt, workspace, scope, b.alias);
+                }
+                else if (nextRetired !== curWm.retired || nextDirty !== curWm.non_seq_dirty) {
+                    db.prepare(`UPDATE team_evidence_watermarks
+            SET retired=?, non_seq_dirty=?, updated_at=?
+            WHERE workspace=? AND scope=? AND alias=? AND affected_kind='procedure'`).run(nextRetired, nextDirty, appliedAt, workspace, scope, b.alias);
+                }
             }
         }
         const outcomes = [];
@@ -693,21 +705,52 @@ export function reverifyTopic(db, identity, policy, input, options = {}) {
                 appliedAt: existing.applied_at,
             };
         }
-        const freshBinding = rows(db, "SELECT source_rev FROM team_evidence_registry WHERE workspace=? AND scope=? AND alias=?", workspace, scope, freshEvidenceAlias)[0];
+        const freshBinding = rows(db, "SELECT source_type, source_rev FROM team_evidence_registry WHERE workspace=? AND scope=? AND alias=?", workspace, scope, freshEvidenceAlias)[0];
         if (!freshBinding) {
             throw new TeamError("invalid");
         }
-        const current = rows(db, "SELECT seq, generation_id, revision, availability FROM team_topics WHERE scope=? AND topic=? AND status='current'", scope, topic)[0];
+        const current = rows(db, "SELECT seq, generation_id, kind, revision, availability, ref FROM team_topics WHERE scope=? AND topic=? AND status='current'", scope, topic)[0];
         if (!current || current.revision !== expectedRevision) {
             throw new TeamError("conflict");
         }
         if (current.availability !== "needs_review" && current.availability !== "invalidated") {
             throw new TeamError("conflict");
         }
+        // Reject incompatible binding types before any writes.
+        if (current.kind === "procedure" && freshBinding.source_type !== "file") {
+            throw new TeamError("conflict");
+        }
+        if (current.kind === "working" && freshBinding.source_type !== "issue" && freshBinding.source_type !== "pr") {
+            throw new TeamError("conflict");
+        }
+        const wm = rows(db, "SELECT last_source_seq FROM team_topic_watermarks WHERE workspace=? AND scope=? AND generation_id=?", workspace, scope, current.generation_id)[0];
+        if (verifiedSourceSeq !== undefined && wm && verifiedSourceSeq < wm.last_source_seq) {
+            throw new TeamError("conflict");
+        }
+        const affectedKind = current.kind === "procedure" ? "procedure" : current.kind === "working" ? "working" : null;
+        if (affectedKind !== null) {
+            const evWm = rows(db, `SELECT retired, non_seq_dirty, last_event_type, last_source_seq
+        FROM team_evidence_watermarks
+        WHERE workspace=? AND scope=? AND alias=? AND affected_kind=?`, workspace, scope, freshEvidenceAlias, affectedKind)[0];
+            if (evWm) {
+                if (evWm.retired === 1 || evWm.non_seq_dirty === 1) {
+                    throw new TeamError("conflict");
+                }
+                if (current.kind === "working" &&
+                    (evWm.last_event_type === "pr_merged" || evWm.last_event_type === "issue_closed")) {
+                    throw new TeamError("conflict");
+                }
+                if (evWm.last_event_type !== "observed" &&
+                    (verifiedSourceSeq === undefined
+                        ? evWm.last_source_seq > 0
+                        : verifiedSourceSeq < evWm.last_source_seq)) {
+                    throw new TeamError("conflict");
+                }
+            }
+        }
         const appliedAt = now();
         db.prepare("UPDATE team_topics SET availability='active' WHERE seq=?").run(current.seq);
         // Persist revision-scoped effective verified alias without rewriting historical ref/author/reviewer.
-        const wm = rows(db, "SELECT last_source_seq FROM team_topic_watermarks WHERE workspace=? AND scope=? AND generation_id=?", workspace, scope, current.generation_id)[0];
         const nextSeq = verifiedSourceSeq !== undefined ? Math.max(wm?.last_source_seq ?? 0, verifiedSourceSeq) : (wm?.last_source_seq ?? 0);
         if (wm) {
             db.prepare(`UPDATE team_topic_watermarks

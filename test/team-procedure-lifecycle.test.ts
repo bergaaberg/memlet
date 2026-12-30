@@ -448,3 +448,295 @@ test("sticky retirement blocks base=0 pending procedure after late file_changed,
   assert.throws(() => r.get({ scope: FERN, topic: "ops/evolve" }), isErr("missing"));
   db.close();
 });
+
+test("reverifyTopic rejects retired, incompatible, and stale-sequence bindings before any writes (finding 1)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "memlet-rv-guard-"));
+  const file = join(dir, "team.sqlite");
+  try {
+    let db = new DatabaseSync(file);
+    db.exec("PRAGMA foreign_keys = ON;");
+    migrateTeam(db);
+    registerEvidence(db, {
+      workspace: WS,
+      scope: FERN,
+      alias: "file/ret-a",
+      sourceType: "file",
+      repoId: "gh:1001",
+      path: "docs/ret-a.md",
+      sourceRev: REV1,
+      observedSourceSeq: 5,
+    });
+    registerEvidence(db, {
+      workspace: WS,
+      scope: FERN,
+      alias: "pr/wrong-kind",
+      sourceType: "pr",
+      repoId: "gh:1001",
+      sourceId: "123",
+    });
+    registerEvidence(db, {
+      workspace: WS,
+      scope: FERN,
+      alias: "file/ret-b",
+      sourceType: "file",
+      repoId: "gh:1001",
+      path: "docs/ret-b.md",
+      sourceRev: REV2,
+    });
+    seedTopic(db, {
+      topic: "ops/retired",
+      kind: "procedure",
+      summary: "Runbook citing file ret-a.",
+      ref: "file/ret-a",
+      request: "ret-1",
+    });
+    applyFileEvent(db, bot, autoOnly, {
+      workspace: WS,
+      scope: FERN,
+      eventId: "evt-ret-del",
+      eventType: "file_deleted",
+      source: { repoId: "gh:1001", path: "docs/ret-a.md" },
+      ordering: { mode: "source_seq", sequence: 10 },
+      observedAt: 500,
+    });
+
+    const eventsBefore = Number(db.prepare("SELECT count(*) AS n FROM team_lifecycle_events").get()!.n);
+    const reader = team(db, writer, full);
+
+    // Retired alias A must conflict with zero writes.
+    assert.throws(
+      () =>
+        reverifyTopic(db, mod, reviewerOnly, {
+          workspace: WS,
+          scope: FERN,
+          topic: "ops/retired",
+          eventId: "evt-rv-retired",
+          expectedRevision: 1,
+          freshEvidenceAlias: "file/ret-a",
+          verifiedSourceSeq: 10,
+          observedAt: 501,
+        }),
+      isErr("conflict"),
+    );
+    // Incompatible PR alias for procedure must conflict with zero writes.
+    assert.throws(
+      () =>
+        reverifyTopic(db, mod, reviewerOnly, {
+          workspace: WS,
+          scope: FERN,
+          topic: "ops/retired",
+          eventId: "evt-rv-kind",
+          expectedRevision: 1,
+          freshEvidenceAlias: "pr/wrong-kind",
+          verifiedSourceSeq: 10,
+          observedAt: 502,
+        }),
+      isErr("conflict"),
+    );
+    // Stale verifiedSourceSeq below latest invalidation sequence must conflict with zero writes.
+    assert.throws(
+      () =>
+        reverifyTopic(db, mod, reviewerOnly, {
+          workspace: WS,
+          scope: FERN,
+          topic: "ops/retired",
+          eventId: "evt-rv-stale",
+          expectedRevision: 1,
+          freshEvidenceAlias: "file/ret-b",
+          verifiedSourceSeq: 9,
+          observedAt: 503,
+        }),
+      isErr("conflict"),
+    );
+
+    assert.equal(Number(db.prepare("SELECT count(*) AS n FROM team_lifecycle_events").get()!.n), eventsBefore);
+    assert.equal(reader.history({ scope: FERN, topic: "ops/retired" })[0]!.availability, "needs_review");
+    assert.throws(() => reader.get({ scope: FERN, topic: "ops/retired" }), isErr("missing"));
+    assert.equal(reader.search({ scopes: [FERN], query: "ret-a" }).results.length, 0);
+
+    // Valid replacement alias B restores visibility and remains tracked after restart.
+    const rv = reverifyTopic(db, mod, reviewerOnly, {
+      workspace: WS,
+      scope: FERN,
+      topic: "ops/retired",
+      eventId: "evt-rv-b",
+      expectedRevision: 1,
+      freshEvidenceAlias: "file/ret-b",
+      verifiedSourceSeq: 10,
+      observedAt: 504,
+    });
+    assert.equal(rv.availability, "active");
+    assert.equal(reader.get({ scope: FERN, topic: "ops/retired" }).availability, "active");
+    db.close();
+
+    db = new DatabaseSync(file);
+    db.exec("PRAGMA foreign_keys = ON;");
+    const chgB = applyFileEvent(db, bot, autoOnly, {
+      workspace: WS,
+      scope: FERN,
+      eventId: "evt-ret-b-chg",
+      eventType: "file_changed",
+      source: { repoId: "gh:1001", path: "docs/ret-b.md" },
+      ordering: { mode: "source_seq", sequence: 11 },
+      observedAt: 505,
+    });
+    assert.equal(chgB.outcomes[0]?.outcome, "needs_review");
+    const r2 = team(db, writer, full);
+    assert.throws(() => r2.get({ scope: FERN, topic: "ops/retired" }), isErr("missing"));
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("non-sequenced file changes (ambiguous and verified descendant) block pending approval in both orders (finding 2)", () => {
+  const cases = [
+    {
+      name: "ambiguous",
+      ordering: { mode: "ambiguous" as const, rev: REV2 },
+    },
+    {
+      name: "git_descendant",
+      ordering: {
+        mode: "git_ancestry" as const,
+        rev: REV2,
+        supersedesRev: REV1,
+        verifiedAncestor: true as const,
+        relation: "event_descends_from_verified" as const,
+      },
+    },
+  ];
+
+  for (const tc of cases) {
+    for (const order of ["change_then_approve", "approve_then_change"] as const) {
+      const db = setupDb();
+      registerEvidence(db, {
+        workspace: WS,
+        scope: FERN,
+        alias: "file/ns-a",
+        sourceType: "file",
+        repoId: "gh:1001",
+        path: "docs/ns-a.md",
+        sourceRev: REV1,
+      });
+      const w = team(db, writer, full);
+      const r = team(db, mod, full);
+      const pending = w.propose({
+        scope: FERN,
+        topic: "ops/nonseq",
+        kind: "procedure",
+        summary: "Procedure pending during non-sequenced edit.",
+        source: { scope: FERN, ref: "file/ns-a" },
+        base: 0,
+        request: "ns-1",
+      });
+
+      const deliverChange = () =>
+        applyFileEvent(db, bot, autoOnly, {
+          workspace: WS,
+          scope: FERN,
+          eventId: `evt-ns-${tc.name === "ambiguous" ? "amb" : "git"}-${order === "change_then_approve" ? "c" : "a"}`,
+          eventType: "file_changed",
+          source: { repoId: "gh:1001", path: "docs/ns-a.md" },
+          ordering: tc.ordering,
+          observedAt: 600,
+        });
+
+      if (order === "change_then_approve") {
+        deliverChange();
+        assert.throws(
+          () => r.review({ scope: FERN, id: pending.id, base: 0, action: "approve", reason: "try" }),
+          isErr("conflict"),
+        );
+        // Host observation cannot clear non_seq_dirty.
+        const obs = recordEvidenceObservation(db, bot, autoOnly, {
+          workspace: WS,
+          scope: FERN,
+          alias: "file/ns-a",
+          affectedKind: "procedure",
+          sourceSeq: 50,
+        });
+        assert.equal(obs.lastSourceSeq, 0);
+        for (const rebuild of [false, true]) {
+          if (rebuild) rebuildTeamIndex(db);
+          assert.throws(() => r.get({ scope: FERN, topic: "ops/nonseq" }), isErr("missing"));
+          assert.equal(r.search({ scopes: [FERN], query: "non-sequenced" }).results.length, 0);
+        }
+        // Reconcile by registering fresh alias file/ns-a-v2 and approving on it.
+        registerEvidence(db, {
+          workspace: WS,
+          scope: FERN,
+          alias: "file/ns-a-v2",
+          sourceType: "file",
+          repoId: "gh:1001",
+          path: "docs/ns-a.md",
+          sourceRev: REV2,
+        });
+        const reconciled = seedTopic(db, {
+          topic: "ops/nonseq",
+          kind: "procedure",
+          summary: "Reconciled procedure on non-sequenced v2.",
+          ref: "file/ns-a-v2",
+          request: "ns-2",
+        });
+        assert.equal(reconciled.availability, "active");
+        for (const rebuild of [false, true]) {
+          if (rebuild) rebuildTeamIndex(db);
+          assert.equal(r.get({ scope: FERN, topic: "ops/nonseq" }).id, reconciled.id);
+          assert.equal(r.search({ scopes: [FERN], query: "non-sequenced" }).results.length, 1);
+        }
+      } else {
+        r.review({ scope: FERN, id: pending.id, base: 0, action: "approve", reason: "ok" });
+        deliverChange();
+        assert.equal(r.history({ scope: FERN, topic: "ops/nonseq" })[0]!.availability, "needs_review");
+        for (const rebuild of [false, true]) {
+          if (rebuild) rebuildTeamIndex(db);
+          assert.throws(() => r.get({ scope: FERN, topic: "ops/nonseq" }), isErr("missing"));
+          assert.equal(r.search({ scopes: [FERN], query: "non-sequenced" }).results.length, 0);
+        }
+      }
+      db.close();
+    }
+  }
+
+  // Verified older ancestor must NOT block approval of the newer revision.
+  const db = setupDb();
+  registerEvidence(db, {
+    workspace: WS,
+    scope: FERN,
+    alias: "file/old-anc",
+    sourceType: "file",
+    repoId: "gh:1001",
+    path: "docs/old-anc.md",
+    sourceRev: REV2,
+  });
+  const w = team(db, writer, full);
+  const r = team(db, mod, full);
+  const p = w.propose({
+    scope: FERN,
+    topic: "ops/old-anc",
+    kind: "procedure",
+    summary: "Current procedure citing REV2.",
+    source: { scope: FERN, ref: "file/old-anc" },
+    base: 0,
+    request: "oa-1",
+  });
+  applyFileEvent(db, bot, autoOnly, {
+    workspace: WS,
+    scope: FERN,
+    eventId: "evt-old-anc",
+    eventType: "file_changed",
+    source: { repoId: "gh:1001", path: "docs/old-anc.md" },
+    ordering: {
+      mode: "git_ancestry",
+      rev: REV1,
+      supersedesRev: REV2,
+      verifiedAncestor: true,
+      relation: "event_is_older_ancestor",
+    },
+    observedAt: 601,
+  });
+  const approved = r.review({ scope: FERN, id: p.id, base: 0, action: "approve", reason: "ok" });
+  assert.equal(approved.availability, "active");
+  db.close();
+});
