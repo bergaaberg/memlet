@@ -137,8 +137,8 @@ test("applyFileEvent flags procedures only, handles idempotency, git ancestry, a
     },
     observedAt: 101,
   });
-  assert.equal(staleGit.outcomes.find((o) => o.outcome === "stale")?.outcome, "stale");
-  assert.equal(staleGit.outcomes.find((o) => o.outcome === "noop")?.outcome, "noop");
+  assert.equal(staleGit.outcomes.find((o) => o.outcome === "stale")?.newAvailability, "active");
+  assert.equal(staleGit.outcomes.find((o) => o.outcome === "noop")?.newAvailability, "active");
   const reader = team(db, writer, full, [{ scope: FERN, topic: "ops/runbook" }]);
   assert.equal(reader.get({ scope: FERN, topic: "ops/runbook" }).id, proc.id);
 
