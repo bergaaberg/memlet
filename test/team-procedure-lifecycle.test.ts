@@ -16,6 +16,7 @@ import {
 import {
   applyFileEvent,
   lifecycleHistory,
+  recordEvidenceObservation,
   registerEvidence,
   reverifyTopic,
   type LifecycleLogEntry,
@@ -58,7 +59,6 @@ function seedTopic(
     ref: string;
     request: string;
     base?: number;
-    observedSourceSeq?: number;
   },
 ) {
   const w = team(db, writer, full);
@@ -71,7 +71,6 @@ function seedTopic(
     source: { scope: FERN, ref: input.ref },
     base: input.base ?? 0,
     request: input.request,
-    ...(input.observedSourceSeq !== undefined ? { observedSourceSeq: input.observedSourceSeq } : {}),
   });
   return r.review({ scope: FERN, id: d.id, base: input.base ?? 0, action: "approve", reason: "ok" });
 }
@@ -321,6 +320,7 @@ test("sticky retirement blocks base=0 pending procedure after late file_changed,
     repoId: "gh:1001",
     path: "docs/del-a.md",
     sourceRev: REV1,
+    observedSourceSeq: 20,
   });
   const w = team(db, writer, full);
   const r = team(db, mod, full);
@@ -332,7 +332,6 @@ test("sticky retirement blocks base=0 pending procedure after late file_changed,
     source: { scope: FERN, ref: "file/del-a" },
     base: 0,
     request: "del-p",
-    observedSourceSeq: 20,
   });
 
   applyFileEvent(db, bot, autoOnly, {
@@ -355,6 +354,15 @@ test("sticky retirement blocks base=0 pending procedure after late file_changed,
   });
 
   assert.throws(() => r.review({ scope: FERN, id: p.id, base: 0, action: "approve", reason: "ok" }), isErr("conflict"));
+  // Even a host observation attempt after deletion cannot clear sticky retirement.
+  const obsRetired = recordEvidenceObservation(db, bot, autoOnly, {
+    workspace: WS,
+    scope: FERN,
+    alias: "file/del-a",
+    affectedKind: "procedure",
+    sourceSeq: 25,
+  });
+  assert.equal(obsRetired.retired, true);
   const pHigh = w.propose({
     scope: FERN,
     topic: "ops/deleted",
@@ -363,7 +371,6 @@ test("sticky retirement blocks base=0 pending procedure after late file_changed,
     source: { scope: FERN, ref: "file/del-a" },
     base: 0,
     request: "del-p2",
-    observedSourceSeq: 25,
   });
   assert.throws(
     () => r.review({ scope: FERN, id: pHigh.id, base: 0, action: "approve", reason: "ok" }),
@@ -371,12 +378,21 @@ test("sticky retirement blocks base=0 pending procedure after late file_changed,
   );
 
   // Revision 1 reverified A->B, then revision 2 approved citing C replaces binding with C.
-  for (const [alias, path, rev] of [
-    ["file/a", "docs/a.md", REV1],
-    ["file/b", "docs/b.md", REV2],
-    ["file/c", "docs/c.md", REV3],
+  for (const [alias, path, rev, observedSourceSeq] of [
+    ["file/a", "docs/a.md", REV1, undefined],
+    ["file/b", "docs/b.md", REV2, undefined],
+    ["file/c", "docs/c.md", REV3, 1],
   ] as const) {
-    registerEvidence(db, { workspace: WS, scope: FERN, alias, sourceType: "file", repoId: "gh:1001", path, sourceRev: rev });
+    registerEvidence(db, {
+      workspace: WS,
+      scope: FERN,
+      alias,
+      sourceType: "file",
+      repoId: "gh:1001",
+      path,
+      sourceRev: rev,
+      ...(observedSourceSeq !== undefined ? { observedSourceSeq } : {}),
+    });
   }
   seedTopic(db, { topic: "ops/evolve", kind: "procedure", summary: "Initial rev 1.", ref: "file/a", request: "ev1" });
   applyFileEvent(db, bot, autoOnly, {
@@ -405,7 +421,6 @@ test("sticky retirement blocks base=0 pending procedure after late file_changed,
     ref: "file/c",
     request: "ev2",
     base: 1,
-    observedSourceSeq: 1,
   });
 
   const onB = applyFileEvent(db, bot, autoOnly, {
