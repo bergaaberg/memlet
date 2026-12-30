@@ -35,6 +35,8 @@ test("deletion recovery fixture passes across separate file-backed SQLite databa
   assert.equal(result.outboxReconciliation, "pass");
   assert.equal(result.failedCutoverRetry, "pass");
   assert.equal(result.abortedRestore, "pass");
+  assert.equal(result.postCutoverFenceEpochRestart, "pass");
+  assert.equal(result.legacyPreMigrationRefusal, "pass");
   assert.equal(result.scopePurgePreservesRecreation, "pass");
 });
 

@@ -23,14 +23,15 @@ The embedded `memlet` entry point stays fully independent of Team:
 
 ## 2. Deployment, upgrades & routine maintenance
 
-1. **Pre-upgrade backup:** Pause writes, checkpoint WAL (`PRAGMA wal_checkpoint(TRUNCATE);`), copy the main database file and record the snapshot's `watermarkLedgerSeq` (`W`, the highest `ledger_seq` guaranteed present in both the snapshot and the independent deletion ledger).
+1. **Pre-upgrade backup:** Pause writes, checkpoint WAL (`PRAGMA wal_checkpoint(TRUNCATE);`), copy the main database file and record a snapshot manifest **before** any restore: `{ snapshotId, workspaceId, watermarkLedgerSeq, hasStableGenerationIds }` (where `watermarkLedgerSeq` = `W`, the highest `ledger_seq` guaranteed present in both the snapshot and the independent deletion ledger). If pre-M5 snapshots without `generation_id` will ever be restored, durably archive the original `(scope, topic) → generation_id` migration mapping alongside the snapshot.
 2. **Additive migration:** Run `migrateTeam(db)` before serving. Migration is idempotent and additive (`availability`, `restoredFrom`, `generation_id` backfill + non-null triggers, `observed_source_seq`, `base_availability`, `expires_at`, M5 lifecycle/watermark/outbox/batch/purge-request tables).
 3. **Independent deletion ledger:** Provision a **separate** SQLite database (distinct backup/retention lifecycle) and initialize it with `migrateDeletionLedger(ledgerDb)`. Retain ledger entries at least as long as the oldest recoverable backup plus a safety buffer (e.g., backup retention + 30 days).
 4. **Index rebuild:** Run operator-only `rebuildTeamIndex(db)` on a dedicated synchronous connection outside active transactions if FTS5 ever drifts.
 5. **Routine maintenance (host-only):**
+   - Load `activeFenceEpoch` from `team_deletion_frontier.restore_fence_epoch` on primary startup and persist/update it in memory after every `cutoverRestore` or `abortRestore`.
    - `archiveExpiredEpisodes(db, identity, policy, { workspace, scope, batchId, batchSize?, cursor?, now?, dryRun? })` — bounded resumable expiry; retry with identical `batchId` and parameters if a response is lost.
    - `relayPurgeOutbox(db, ledgerDb, workspace)` — commits ledger entries and `committed_frontier_seq` durably **before** marking `team_purge_outbox.delivered_at` locally.
-   - `purgeKnowledge(db, identity, policy, { workspace, scope, requestId, target, confirmation, dryRun?, expectedGenerations? })` — requires explicit `requestId` and confirmation string (`purge:<scope>:<topic>` or `purge:<scope>`); dry-run first when purging broadly.
+   - `purgeKnowledge(db, identity, policy, { workspace, scope, requestId, target, confirmation, fenceEpoch: activeFenceEpoch, dryRun?, expectedGenerations? })` — requires explicit `requestId`, confirmation string (`purge:<scope>:<topic>` or `purge:<scope>`), and the **current `fenceEpoch`** (omitting `fenceEpoch` defaults to `0`, which fails `relayPurgeOutbox` with `stale_restore_epoch` after any restore or abort). Dry-run first when purging broadly.
 
 ## 3. Recovery runbook (snapshot + independent deletion ledger)
 
@@ -45,21 +46,47 @@ Use this procedure whenever restoring from a historical snapshot so purged data 
    // Bumps restore_fence_epoch and sets restore_in_progress = 1.
    // Records W (snapshot watermarkLedgerSeq) and F (handle.committedFrontierSeq).
    ```
-3. **Load snapshot into an isolated staging DB** with `PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;`.
+3. **Load snapshot into an isolated staging DB and run the pre-migration provenance gate** (`PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;`):
+   - **Never call `migrateTeam(stagingDb)` on a pre-`generation_id` snapshot.** Migrating a legacy copy independently mints unrelated random UUIDs, so ledger tombstones miss purged rows and post-migration checks cannot detect the resurrection.
+   - Probe the raw restored snapshot **before** any migration:
+     ```ts
+     const cols = new Set(
+       (stagingDb.prepare("PRAGMA table_info(team_topics)").all() as { name: string }[]).map((c) => c.name),
+     );
+     const hasGenCol = cols.has("generation_id");
+     const missingGenRows = hasGenCol
+       ? Number(stagingDb.prepare("SELECT count(*) AS n FROM team_topics WHERE generation_id IS NULL OR generation_id = ''").get()!.n)
+       : 1;
+     const hasStableGenerationIds = manifest.hasStableGenerationIds === true && hasGenCol && missingGenRows === 0;
+     ```
+   - If `hasStableGenerationIds` is `false` and the original durable `(scope, topic) → generation_id` mapping has not been restored (`hasDurableMapping: false`), call `replayDeletionLedger(..., { hasStableGenerationIds: false, hasDurableMapping: false })` to fail closed with `missing_generation_id_mapping`, then call `abortRestore(ledgerDb, handle)` and keep staging offline with **no cutover**.
 4. **Replay contiguous deletion ledger `[W + 1 .. F]` and reconcile any populated outbox rows:**
    ```ts
-   const result = replayDeletionLedger(stagingDb, ledgerDb, handle, snapshotWatermarkLedgerSeq);
+   const result = replayDeletionLedger(stagingDb, ledgerDb, handle, snapshotWatermarkLedgerSeq, {
+     hasStableGenerationIds,
+     hasDurableMapping: manifest.hasDurableMapping === true,
+   });
    // - Deletes purged generation_ids and attributed orphaned events/evidence/watermarks (FK-safe).
    // - Reconciles lost-ack outbox rows (<= F) and commits contiguous uncommitted outbox rows (> F).
    // - Advances sqlite_sequence so next purge allocates F' + 1.
    // - Rebuilds FTS5 index from surviving current, active rows.
    ```
 5. **Verify zero resurrection:** Confirm purged `generation_id`s are absent from `get`, `search`, `history`, `listPending`, and `exportScope`, while surviving shared aliases and recreated topics (with distinct `generation_id`s) remain intact.
-6. **Atomic cutover release:**
+6. **Atomic cutover release & epoch handoff:**
    ```ts
    cutoverRestore(ledgerDb, handle, result.finalFrontierSeq);
+   // Persist/adopt handle.fenceEpoch as activeFenceEpoch on the promoted primary.
+   // On every subsequent restart, read team_deletion_frontier.restore_fence_epoch before accepting purges.
+   const next = purgeKnowledge(stagingDb, admin, policy, {
+     workspace,
+     scope,
+     requestId,
+     target,
+     confirmation,
+     fenceEpoch: activeFenceEpoch,
+   });
    ```
-   Only switch traffic onto `stagingDb` after `cutoverRestore` succeeds.
+   Only switch traffic onto `stagingDb` after `cutoverRestore` succeeds. Deposed writers carrying older epochs (or omitting `fenceEpoch`, which defaults to `0`) remain fenced with `RecoveryError("stale_restore_epoch")`.
 
 ### Handling failures & fail-closed errors
 
@@ -77,7 +104,7 @@ Use this procedure whenever restoring from a historical snapshot so purged data 
 
 ### Aborting an in-progress restore
 
-If staging validation fails before cutover, call `abortRestore(ledgerDb, handle)`. This clears `restore_in_progress = 0` and `active_restore_id = NULL` **while keeping `restore_fence_epoch` monotonically bumped**, so stale pre-restore writers remain fenced. The surviving active primary can then adopt the bumped epoch to resume relaying its outbox.
+If staging validation fails before cutover, call `abortRestore(ledgerDb, handle)`. This clears `restore_in_progress = 0` and `active_restore_id = NULL` **while keeping `restore_fence_epoch` monotonically bumped**, so stale pre-restore writers remain fenced. Before resuming writes or after a restart, the surviving active primary must reload `activeFenceEpoch` from `team_deletion_frontier.restore_fence_epoch`, relay any pre-abort outbox rows via `relayPurgeOutbox(db, ledgerDb, workspace, { adoptedEpoch: activeFenceEpoch })`, and pass `fenceEpoch: activeFenceEpoch` on all subsequent `purgeKnowledge()` calls.
 
 ## 4. Downtime, RPO/RTO & rollback limits
 

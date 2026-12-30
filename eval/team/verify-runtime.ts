@@ -3,7 +3,7 @@
 // real independent file-backed SQLite databases, embedded independence, lifecycle write
 // counts, and 10,000-topic WAL scale metrics (#23).
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
@@ -621,8 +621,49 @@ export function verifyDeletionRecoveryFromFixture() {
     });
     assert.deepEqual(nextPurge.outboxSeqs, [fixture.expectedAfterRestore.nextPurgeAllocatedSeq]);
     assert.equal(relayPurgeOutbox(staging, ledger, fixture.workspaceId).committedFrontierSeq, 12);
+
+    // Verify exact post-cutover runbook restart sequence: reload activeFenceEpoch from frontier and pass it to purgeKnowledge.
     staging.close();
     ledger.close();
+    const restartedStaging = new DatabaseSync(stagingPath);
+    restartedStaging.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;");
+    const restartedLedger = new DatabaseSync(ledgerPath);
+    restartedLedger.exec("PRAGMA journal_mode=WAL;");
+    const activeEpoch = Number(
+      (restartedLedger.prepare("SELECT restore_fence_epoch FROM team_deletion_frontier WHERE workspace_id=?").get(fixture.workspaceId) as { restore_fence_epoch: number }).restore_fence_epoch,
+    );
+    assert.equal(activeEpoch, handleA.fenceEpoch);
+
+    // Omitting fenceEpoch (default 0, deposed writer) fails ordinary relay with stale_restore_epoch.
+    const rw = team(restartedStaging, writer, full);
+    const rr = team(restartedStaging, mod, full);
+    rr.review(approve(rw.propose({ ...draft, request: "ep-dep", topic: "ops/deposed", summary: "Deposed check." })));
+    purgeKnowledge(restartedStaging, admin, full, {
+      workspace: fixture.workspaceId,
+      scope: "project/fern",
+      requestId: "req-deposed-13",
+      target: { kind: "topic", topic: "ops/deposed" },
+      confirmation: "purge:project/fern:ops/deposed",
+      // intentionally omitted -> defaults to fenceEpoch: 0
+    });
+    expectRecoveryError(() => relayPurgeOutbox(restartedStaging, restartedLedger, fixture.workspaceId), "stale_restore_epoch");
+    // Primary explicitly adopts activeEpoch for that stale row, then subsequent purges passing activeEpoch relay cleanly without adoptedEpoch.
+    assert.equal(
+      relayPurgeOutbox(restartedStaging, restartedLedger, fixture.workspaceId, { adoptedEpoch: activeEpoch }).committedFrontierSeq,
+      13,
+    );
+    rr.review(approve(rw.propose({ ...draft, request: "ep-ok", topic: "ops/after-cutover", summary: "Post cutover check." })));
+    purgeKnowledge(restartedStaging, admin, full, {
+      workspace: fixture.workspaceId,
+      scope: "project/fern",
+      requestId: "req-after-cutover-14",
+      target: { kind: "topic", topic: "ops/after-cutover" },
+      confirmation: "purge:project/fern:ops/after-cutover",
+      fenceEpoch: activeEpoch,
+    });
+    assert.equal(relayPurgeOutbox(restartedStaging, restartedLedger, fixture.workspaceId).committedFrontierSeq, 14);
+    restartedStaging.close();
+    restartedLedger.close();
 
     // 3b. Populated outbox reconciliation (lost ack seq 10 + uncommitted seq 11).
     const ob = fixture.populatedOutboxRecoveryCase;
@@ -900,11 +941,63 @@ export function verifyDeletionRecoveryFromFixture() {
     spDb.close();
     spLedger.close();
 
+    // 3e. Real file-backed pre-generation_id legacy copy regression (refuse BEFORE migrateTeam; no cutover).
+    const legSrcPath = join(dir, "legacy-src.sqlite");
+    const legPrimaryPath = join(dir, "legacy-primary.sqlite");
+    const legBackupPath = join(dir, "legacy-backup.sqlite");
+    const legLedgerPath = join(dir, "legacy-ledger.sqlite");
+    const legSrc = new DatabaseSync(legSrcPath);
+    seedLegacyPreview(legSrc);
+    legSrc.close();
+    copyFileSync(legSrcPath, legPrimaryPath);
+    copyFileSync(legSrcPath, legBackupPath);
+
+    const legPrimary = new DatabaseSync(legPrimaryPath);
+    migrateTeam(legPrimary);
+    const legLedger = new DatabaseSync(legLedgerPath);
+    migrateDeletionLedger(legLedger);
+    purgeKnowledge(legPrimary, admin, full, {
+      workspace: fixture.workspaceId,
+      scope: "project/fern",
+      requestId: "req-leg-purge",
+      target: { kind: "topic", topic: "db/legacy" },
+      confirmation: "purge:project/fern:db/legacy",
+    });
+    assert.equal(relayPurgeOutbox(legPrimary, legLedger, fixture.workspaceId).committedFrontierSeq, 1);
+    legPrimary.close();
+
+    // Run pre-migration provenance probe on backup BEFORE migrateTeam.
+    const legBackup = new DatabaseSync(legBackupPath);
+    const backupCols = new Set(
+      (legBackup.prepare("PRAGMA table_info(team_topics)").all() as { name: string }[]).map((c) => c.name),
+    );
+    const hasStableGenerationIds = backupCols.has("generation_id");
+    assert.equal(hasStableGenerationIds, false);
+    const legH = beginRestore(legLedger, fixture.workspaceId, "rst-legacy-file");
+    expectRecoveryError(
+      () => replayDeletionLedger(legBackup, legLedger, legH, 0, { hasStableGenerationIds, hasDurableMapping: false }),
+      "missing_generation_id_mapping",
+    );
+    abortRestore(legLedger, legH);
+    const legFrontier = legLedger
+      .prepare("SELECT restore_in_progress FROM team_deletion_frontier WHERE workspace_id=?")
+      .get(fixture.workspaceId) as { restore_in_progress: number };
+    assert.equal(legFrontier.restore_in_progress, 0);
+    // Backup must remain untouched (no bogus UUID backfill / no migrateTeam executed).
+    assert.equal(
+      (legBackup.prepare("PRAGMA table_info(team_topics)").all() as { name: string }[]).some((c) => c.name === "generation_id"),
+      false,
+    );
+    legBackup.close();
+    legLedger.close();
+
     return {
       fixtureReplay: "pass",
       outboxReconciliation: "pass",
       failedCutoverRetry: "pass",
       abortedRestore: "pass",
+      postCutoverFenceEpochRestart: "pass",
+      legacyPreMigrationRefusal: "pass",
       coverageCases: ["incomplete_deletion_ledger", "ledger_sequence_gap", "ledger_missing_tail", "ledger_conflict", "missing_generation_id_mapping"],
       scopePurgePreservesRecreation: "pass",
     };
