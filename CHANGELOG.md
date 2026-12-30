@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add the optional `memlet/team` entry point for reviewed, versioned topics and scoped lexical search on Node SQLite with FTS5. Run `migrateTeam(db)` only when enabling Team. No embedded schema changes. See [TEAM.md](TEAM.md).
+
 ## 0.2.0
 
 Token use and history. Measured with `pnpm eval` (eval/RESULTS.md); token counts there

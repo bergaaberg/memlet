@@ -15,6 +15,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./team": {
+      "types": "./dist/team/index.d.ts",
+      "default": "./dist/team/index.js"
     }
   },
   "files": [
@@ -25,7 +29,8 @@
     "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "test": "node --test test/*.test.ts",
     "check": "pnpm typecheck && pnpm test && pnpm build && git diff --exit-code -- dist && test -z \"$(git ls-files --others --exclude-standard -- dist)\"",
-    "eval": "node eval/run.ts"
+    "eval": "node eval/run.ts",
+    "eval:team": "node eval/team/run.ts"
   },
   "devDependencies": {
     "@anthropic-ai/sdk": "^1.8.0",

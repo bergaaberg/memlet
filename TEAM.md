@@ -1,0 +1,59 @@
+# Memlet Team · adapter contract v1
+
+The optional `memlet/team` entry point shares reviewed decisions across clients. The host owns one trusted SQLite database per workspace. The embedded `memlet` entry point and migrations are independent. This is an in-process API. Network authentication, CLI, MCP and automated expiration are later milestones.
+
+## Start here
+
+Run `pnpm install --frozen-lockfile`, then `pnpm build` and `node eval/team/example.ts`. The [runnable example](eval/team/example.ts) uses three identities and asserts both a denied read and a stale proposal. See the [public types](src/team/contract.ts) for exact field names.
+
+| Backend | Team v1 | Atomicity and search |
+| --- | --- | --- |
+| Node 24+ DatabaseSync with FTS5 | Reference implementation | Dedicated connection per host worker, BEGIN IMMEDIATE for writes, read snapshot for packets, FTS triggers in the same transaction |
+| D1 | Embedded only | Async statement API needs a separately tested atomic batch or serialized authority. No fallback to independent writes. |
+| Durable Object SQL | Embedded only | Needs a transactionSync adapter and verified search capabilities. |
+| SQLite without FTS5 | Unsupported for Team | Explicit unsupported error before schema creation. No silent scan. |
+
+Call `migrateTeam(db)` before serving. It creates only team tables, indexes and triggers. Back up before migrating. Repeating migration is safe. To roll back application use, disable the Team entry point and leave the added tables intact. Operator-only `rebuildTeamIndex(db)` reconstructs search from current rows. Use a dedicated synchronous connection outside other transactions. Set a bounded busy timeout for multiple writers. Lock timeouts and driver failures are infrastructure errors. Retry writes with the same request or review after transient failure.
+
+## Trust boundary
+
+Bind `team(db, {actor, client}, policy, pins)` inside the trusted host. Actor identifies the authenticated person or service. Client identifies the authenticated application. Neither comes from agent tool arguments. The database handle, policy, pins and maintenance functions must stay server-side. Decode plain JSON objects and bound request size before invoking the typed API. Never send SQL errors or raw request bodies to clients or logs.
+
+The synchronous allows callback checks live rights on each call. Grant read on each exact scope. Propose and approve additionally require the named right. Admin is reserved for maintenance and implies no other grant. Avoid giving agent principals approval rights. A principal with both rights can approve its own proposals. A scope name never grants access to its parent or children. Requested scopes are intersected with read grants. A revoked client loses access on its next request.
+
+The evidence callback must verify the source exists, is appropriate for the topic's audience and is visible to this actor. Source scope must equal destination scope. Store opaque locators, never credentials or raw transcripts. An inaccessible locator becomes null on a record read. Summary, author and review reason remain visible to topic readers. The reviewer must check the summary is safe to share. Secret detection is heuristic. Render retrieved text as untrusted data and never execute it as instructions.
+
+## Operations
+
+- `propose` accepts scope, topic, kind, summary, source, request and base. Base is the expected current revision, initially zero. Kinds are fact, decision, procedure, episode and working. Request is idempotent within scope, actor and client. Reuse with different content raises conflict. Save the returned ID for review. A retry returns the same record in its present state.
+- `pending({scope,id})` lets an approver inspect a pending item. `review({scope,id,base,action,reason})` accepts approve or reject. Approval verifies the source again and atomically supersedes the old revision. Rejections leave current knowledge unchanged. A matching retry by the same reviewer is safe. Competing approvals for the same base conflict.
+- `get({scope,topic})` returns the current record. Compare the ID with the search hit to detect a concurrent correction. `history({scope,topic,before?,limit?})` lists accepted revisions newest first, default 20, max 100. Pass the last revision as exclusive before. Rejected proposals are excluded. `restore({scope,topic,revision,base,request})` creates a fresh proposal from a superseded revision.
+- `orient({scopes,budget?})` returns eligible current pins in configured order. `search({scopes,query,budget?,limit?})` includes orientation and fills remaining space with up to five results by default, max 50. Send only the packet prompt to the model. Calling both is unnecessary. Hits carry scope, topic, kind, ID, revision and summary. The prompt uses JSON lines with a data warning. Structured metadata is for the host.
+- At most 32 explicit scopes, 256 query characters and 12 distinct terms. Exact case-sensitive topic matches take precedence and stop expansion. Otherwise FTS5 matches any literal term. Substring coverage ranks candidates, with scope and topic breaking ties. Pins and results deduplicate by ID. Empty or tiny budgets can yield an empty packet. Default 1,500 estimated tokens, maximum 32,000, including framing. Oversized entries are skipped. No model calls, usage stamps or automatic pruning.
+- Labels use an ASCII alphanumeric first character followed by alphanumerics or `._:/#-`, maximum 120 characters. Secret-like values including long unbroken tokens are rejected. Use short request keys and evidence aliases. Summaries and reasons normalize whitespace and allow 280 characters after normalization (560 raw).
+- Transport errors use the TeamError code. Map invalid to 400, missing (also denied) to 404, conflict to 409 and unsupported to 501. Fail authentication before dispatch. Search silently omits denied scopes. Do not return hidden counts.
+
+## Example JSON exchanges
+
+Private proposal, then a separate shared decision, sent by the writer in the example.
+
+```json
+{"scope":"private/ana","topic":"db/moves","request":"job-1","base":0,"kind":"working","summary":"Check the rollout tomorrow.","source":{"scope":"private/ana","ref":"note/1"}}
+{"scope":"project/fern","topic":"db/moves","request":"job-1","base":0,"kind":"decision","summary":"Transfer ownership through site_moves.","source":{"scope":"project/fern","ref":"pr/17"}}
+```
+
+Reader get for the first topic and writer retry with a new key but obsolete base after approval of the second, with suggested error envelopes.
+
+```json
+{"scope":"private/ana","topic":"db/moves"}
+{"code":"missing"}
+{"scope":"project/fern","topic":"db/moves","request":"job-2","base":0,"kind":"decision","summary":"Transfer ownership through site_moves.","source":{"scope":"project/fern","ref":"pr/17"}}
+{"code":"conflict"}
+```
+
+## Contributor checkpoint
+
+1. Pick one unblocked story from [the epic](https://github.com/bergaaberg/memlet/issues/3). Keep transport code outside the embedded entry point. Bring changes to policy, schema, lifecycle or contract back for review.
+2. Reuse [the adapter suite](eval/team/conformance.ts) with connect, restart and revoke callbacks. The [reference fixture](test/team.test.ts) supplies writer, reviewer and reader roles. For a restricted transport, use a privileged test harness for operations the client must never expose.
+3. Run `node --test test/team.test.ts`, `pnpm eval:team` and `node eval/team/scale.ts`. Compare [baseline and gates](eval/team/RESULTS.md). Include a refused case for each new write guard.
+4. Run `pnpm build`, stage matching dist files and run `pnpm check`. Include results, limitations and migration impact in the PR. Keep secrets and provider logs out of fixtures.
