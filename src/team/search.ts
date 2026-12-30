@@ -106,12 +106,15 @@ export function retrieve(
 
       const winnerIsPinned = pinSeen.has(winner.id);
       if (winnerIsPinned) {
+        let winnerAdded = false;
         for (const pin of pinHits) {
           if (pin.id === winner.id) {
             packet.orientation.push(pin);
+            winnerAdded = true;
             continue;
           }
-          if (estimateTokens(renderPrompt([...packet.orientation, pin, winner])) <= budget) {
+          const candidate = winnerAdded ? [...packet.orientation, pin] : [...packet.orientation, pin, winner];
+          if (estimateTokens(renderPrompt(candidate)) <= budget) {
             packet.orientation.push(pin);
           }
         }
