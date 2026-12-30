@@ -1,52 +1,120 @@
 {
   "version": 1,
+  "workspace": "ws-acme",
   "clockNowMs": 1700000000000,
   "cases": [
     {
       "id": "unauthorized_propose_actor",
+      "kind": "event",
+      "actor": "agent-1",
       "actorRights": ["read", "propose"],
+      "scope": "project/fern",
       "eventType": "pr_merged",
       "expectedError": "missing",
       "expectedAvailabilityChange": null
     },
     {
       "id": "unauthorized_approve_actor",
+      "kind": "event",
+      "actor": "reviewer-1",
       "actorRights": ["read", "approve"],
+      "scope": "project/fern",
       "eventType": "file_changed",
       "expectedError": "missing",
       "expectedAvailabilityChange": null
     },
     {
-      "id": "unrelated_repo_noop",
+      "id": "reverify_reviewer_only_succeeds",
+      "kind": "reverify",
+      "actor": "reviewer-1",
+      "actorRights": ["read", "approve"],
+      "evidencePermitted": true,
+      "scope": "project/fern",
+      "topic": "ops/cert-rotation",
+      "generationId": "gen-rev-1",
+      "originalAlias": "file/runbook-v1",
+      "freshEvidenceAlias": "file/runbook-v2",
+      "expectedRevision": 2,
+      "expectedOutcome": "applied",
+      "expectedAvailability": "active",
+      "expectedOriginalProvenanceUnchanged": true,
+      "expectedRecordedFreshAlias": "file/runbook-v2"
+    },
+    {
+      "id": "reverify_automation_only_denied",
+      "kind": "reverify",
+      "actor": "bot-lifecycle",
       "actorRights": ["automate"],
+      "evidencePermitted": true,
+      "scope": "project/fern",
+      "topic": "ops/cert-rotation",
+      "generationId": "gen-rev-1",
+      "originalAlias": "file/runbook-v1",
+      "freshEvidenceAlias": "file/runbook-v2",
+      "expectedRevision": 2,
+      "expectedError": "missing",
+      "expectedAvailability": "needs_review"
+    },
+    {
+      "id": "unrelated_repo_noop",
+      "kind": "event",
+      "actor": "bot-lifecycle",
+      "actorRights": ["automate"],
+      "scope": "project/fern",
       "eventType": "pr_merged",
-      "targetKind": "working",
       "topicRepoId": "gh:1001",
       "eventRepoId": "gh:9999",
+      "sourceId": "17",
       "expectedOutcome": "noop",
       "expectedAvailability": "active"
     },
     {
-      "id": "pr_merged_invalidates_working_only",
+      "id": "pr_merged_multi_scope_and_multi_topic",
+      "kind": "multi_scope_event",
+      "actor": "bot-lifecycle",
       "actorRights": ["automate"],
-      "eventType": "pr_merged",
-      "targets": [
-        { "topic": "work/pr-17", "kind": "working", "expectedAvailability": "invalidated" },
-        { "topic": "db/moves", "kind": "decision", "expectedAvailability": "active" }
+      "eventId": "evt-pr17-merged",
+      "payloadHash": "sha256:pr17-merged-v1",
+      "eventRepoId": "gh:1001",
+      "sourceId": "17",
+      "deliveries": [
+        {
+          "scope": "project/fern",
+          "alias": "pr/fern-17",
+          "topics": [
+            { "topic": "work/pr-17-a", "generationId": "gen-fern-a", "kind": "working", "expectedAvailability": "invalidated" },
+            { "topic": "work/pr-17-b", "generationId": "gen-fern-b", "kind": "working", "expectedAvailability": "invalidated" },
+            { "topic": "db/moves", "generationId": "gen-fern-dec", "kind": "decision", "expectedAvailability": "active" }
+          ]
+        },
+        {
+          "scope": "project/pine",
+          "alias": "pr/pine-17",
+          "topics": [
+            { "topic": "work/pine-pr-17", "generationId": "gen-pine-a", "kind": "working", "expectedAvailability": "invalidated" }
+          ]
+        }
       ],
       "pendingProposalStaysPending": true
     },
     {
       "id": "reopened_requires_fresh_confirmation",
+      "kind": "event",
+      "actor": "bot-lifecycle",
       "actorRights": ["automate"],
+      "scope": "project/fern",
       "eventType": "reopened",
       "priorAvailability": "invalidated",
       "ordering": { "mode": "source_seq", "priorSeq": 10, "eventSeq": 11 },
+      "expectedOutcome": "applied",
       "expectedAvailability": "needs_review"
     },
     {
-      "id": "late_event_after_newer_verification_ignored",
+      "id": "late_event_after_restart_ignored",
+      "kind": "event_after_restart",
+      "actor": "bot-lifecycle",
       "actorRights": ["automate"],
+      "scope": "project/fern",
       "eventType": "file_changed",
       "targetKind": "procedure",
       "ordering": { "mode": "source_seq", "priorSeq": 20, "eventSeq": 15 },
@@ -54,8 +122,47 @@
       "expectedAvailability": "active"
     },
     {
-      "id": "ambiguous_git_revision_flags_needs_review",
+      "id": "verified_git_ancestry_older_ignored_stale",
+      "kind": "event",
+      "actor": "bot-lifecycle",
       "actorRights": ["automate"],
+      "scope": "project/fern",
+      "eventType": "file_changed",
+      "targetKind": "procedure",
+      "ordering": {
+        "mode": "git_ancestry",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "supersedesRev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "verifiedAncestor": true,
+        "relation": "event_is_older_ancestor"
+      },
+      "expectedOutcome": "stale",
+      "expectedAvailability": "active"
+    },
+    {
+      "id": "verified_git_ancestry_newer_flags_needs_review",
+      "kind": "event",
+      "actor": "bot-lifecycle",
+      "actorRights": ["automate"],
+      "scope": "project/fern",
+      "eventType": "file_changed",
+      "targetKind": "procedure",
+      "ordering": {
+        "mode": "git_ancestry",
+        "rev": "0000000000000000000000000000000000000001",
+        "supersedesRev": "ffffffffffffffffffffffffffffffffffffffff",
+        "verifiedAncestor": true,
+        "relation": "event_descends_from_verified"
+      },
+      "expectedOutcome": "needs_review",
+      "expectedAvailability": "needs_review"
+    },
+    {
+      "id": "ambiguous_git_revision_flags_needs_review",
+      "kind": "event",
+      "actor": "bot-lifecycle",
+      "actorRights": ["automate"],
+      "scope": "project/fern",
       "eventType": "file_changed",
       "targetKind": "procedure",
       "ordering": { "mode": "ambiguous", "rev": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" },
@@ -64,49 +171,113 @@
     },
     {
       "id": "file_rename_preserves_old_alias",
+      "kind": "rename",
+      "actor": "bot-lifecycle",
       "actorRights": ["automate"],
+      "scope": "project/fern",
       "eventType": "file_renamed",
-      "targetKind": "procedure",
+      "oldAlias": "file/runbook-v1",
+      "newAlias": "file/runbook-v2-renamed",
+      "oldPath": "docs/old.md",
+      "newPath": "docs/new.md",
+      "expectedOutcome": "needs_review",
       "expectedAvailability": "needs_review",
       "expectedOldAliasImmutable": true
     },
     {
-      "id": "duplicate_event_idempotent",
-      "actorRights": ["automate"],
-      "eventType": "pr_merged",
-      "duplicateEventId": true,
-      "expectedOutcome": "duplicate"
+      "id": "duplicate_event_same_payload_idempotent_after_restart",
+      "kind": "replay",
+      "scope": "project/fern",
+      "eventId": "evt-dup-1",
+      "firstPayloadHash": "sha256:same-payload",
+      "replayPayloadHash": "sha256:same-payload",
+      "expectedFirstOutcome": "applied",
+      "expectedReplayOutcome": "duplicate"
     },
     {
-      "id": "concurrent_approval_race_atomic",
-      "actorRights": ["automate"],
-      "eventType": "pr_merged",
-      "concurrentWith": "review(approve)",
+      "id": "duplicate_event_different_payload_conflicts",
+      "kind": "replay",
+      "scope": "project/fern",
+      "eventId": "evt-dup-2",
+      "firstPayloadHash": "sha256:payload-a",
+      "replayPayloadHash": "sha256:payload-b",
+      "expectedFirstOutcome": "applied",
+      "expectedReplayError": "conflict"
+    },
+    {
+      "id": "approval_vs_invalidation_invalidation_first_blocks_stale_approval",
+      "kind": "race",
+      "base": 1,
+      "order": "invalidate_then_approve",
+      "expectedApprovalError": "conflict",
+      "expectedCurrentAvailability": "invalidated",
+      "expectSingleCurrentRevision": true,
+      "expectRebuildMatchesLive": true
+    },
+    {
+      "id": "approval_vs_invalidation_approval_first_then_invalidated",
+      "kind": "race",
+      "base": 1,
+      "order": "approve_then_invalidate",
+      "expectedApprovalError": null,
+      "expectedCurrentAvailability": "invalidated",
+      "expectSingleCurrentRevision": true,
+      "expectRebuildMatchesLive": true
+    },
+    {
+      "id": "approval_vs_invalidation_no_current_row_invalidation_first",
+      "kind": "race",
+      "base": 0,
+      "order": "invalidate_then_approve",
+      "expectedApprovalError": "conflict",
+      "expectedCurrentAvailability": null,
+      "expectSingleCurrentRevision": true,
+      "expectRebuildMatchesLive": true
+    },
+    {
+      "id": "approval_vs_invalidation_no_current_row_approval_first",
+      "kind": "race",
+      "base": 0,
+      "order": "approve_then_invalidate",
+      "expectedApprovalError": null,
+      "expectedCurrentAvailability": "invalidated",
       "expectSingleCurrentRevision": true,
       "expectRebuildMatchesLive": true
     },
     {
       "id": "episode_expiry_exact_boundary_due",
+      "kind": "event",
+      "actor": "bot-lifecycle",
       "actorRights": ["automate"],
+      "scope": "project/fern",
       "eventType": "episode_expired",
       "targetKind": "episode",
       "expiresAt": 1700000000000,
+      "expectedOutcome": "applied",
       "expectedAvailability": "archived"
     },
     {
       "id": "episode_expiry_exact_boundary_future",
+      "kind": "event",
+      "actor": "bot-lifecycle",
       "actorRights": ["automate"],
+      "scope": "project/fern",
       "eventType": "episode_expired",
       "targetKind": "episode",
       "expiresAt": 1700000000001,
+      "expectedOutcome": "noop",
       "expectedAvailability": "active"
     },
     {
       "id": "decision_never_expires_by_age",
+      "kind": "event",
+      "actor": "bot-lifecycle",
       "actorRights": ["automate"],
+      "scope": "project/fern",
       "eventType": "episode_expired",
       "targetKind": "decision",
       "expiresAt": 1600000000000,
+      "expectedOutcome": "noop",
       "expectedAvailability": "active"
     }
   ]

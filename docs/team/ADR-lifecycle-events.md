@@ -6,20 +6,29 @@
 
 ## Decision
 
-Ingest normalized lifecycle events only through a **trusted host operation** bound to a dedicated automation principal holding the explicit `automate` scope grant (additive right reserved for lifecycle handlers). Ordinary `read`, `propose`, and `approve` rights **never** authorize event ingestion. Event ingestion is never exposed over MCP or the agent CLI.
+Split automated lifecycle ingestion and human re-verification into **separate host operations with distinct authority**:
 
-## Event envelope & idempotent ledger (M5 additive schema sketch)
+1. **`applyLifecycleEvent(principal, event)`** (automated ingestion):
+   - Requires explicit `automate` grant on `event.scope`. Ordinary `read`, `propose`, and `approve` rights fail closed with `TeamError("missing")`.
+   - Handles `issue_closed`, `pr_merged`, `reopened`, `file_changed`, `file_deleted`, `file_renamed`, and `episode_expired`.
+   - Never exposed over MCP or the agent CLI.
+2. **`reverifyTopic(principal, input)`** (human re-verification):
+   - Requires `read` + `approve` on `input.scope` **AND** `policy.evidence(principal, { scope: input.scope, ref: input.freshEvidenceAlias }) === true`.
+   - Automation-only principals (`automate` without `approve`) are denied with `TeamError("missing")`.
+   - Human reviewers (`read` + `approve`, without `automate`) succeed.
+   - Records `fresh_evidence_alias`, reviewer `actor`, `generation_id`, and `expected_revision` in the append-only lifecycle outcome + watermark tables **without rewriting** historical `team_topics.source_ref`, `author`, or `reviewer`.
+
+## Event envelope, idempotent ledger & persisted watermarks (M5 additive schema sketch)
 
 ```ts
-type LifecycleEventType =
+type AutomatedEventType =
   | "issue_closed"
   | "pr_merged"
   | "reopened"
   | "file_changed"
   | "file_deleted"
   | "file_renamed"
-  | "episode_expired"
-  | "reverified";
+  | "episode_expired";
 
 type OrderingEvidence =
   | { mode: "source_seq"; sequence: number }           // trusted monotonic counter from source
@@ -27,61 +36,105 @@ type OrderingEvidence =
   | { mode: "ambiguous"; rev: string };                // incomparable DAG / missing sequence
 ```
 
-Envelope fields: `eventId`, `workspace`, `scope`, `eventType`, `sourceBinding` (`sourceType`, `repoId`, `sourceId?`, `path?`, `newPath?`), `ordering`, `observedAt` (epoch ms), `expectedRevision?` (optimistic concurrency guard when targeting a specific revision), and `reason` (short sanitized label — no raw webhook payloads or secrets).
+Envelope fields: `eventId`, `payloadHash` (SHA-256 of canonical event payload), `workspace`, `scope`, `eventType`, `sourceBinding` (`sourceType`, `repoId`, `sourceId?`, `path?`, `newPath?`, `newAlias?`), `ordering`, `observedAt` (epoch ms), `expectedRevision?`, and `reason` (short sanitized label — no raw webhook payloads or secrets).
 
 ```sql
+-- Per-scope delivery ledger; payload_hash detects eventId reuse with mismatched payloads.
 CREATE TABLE IF NOT EXISTS team_lifecycle_events (
   workspace TEXT NOT NULL,
-  event_id TEXT NOT NULL,
   scope TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
   event_type TEXT NOT NULL,
-  target_id TEXT,
-  outcome TEXT NOT NULL, -- 'applied' | 'duplicate' | 'stale' | 'needs_review' | 'noop'
   actor TEXT NOT NULL,
   observed_at INTEGER NOT NULL,
   applied_at INTEGER NOT NULL,
-  PRIMARY KEY (workspace, event_id)
+  PRIMARY KEY (workspace, scope, event_id)
+);
+
+-- Per-generation outcome ledger; coordinates directly with #52 generation-based purge.
+CREATE TABLE IF NOT EXISTS team_lifecycle_outcomes (
+  workspace TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  generation_id TEXT NOT NULL,
+  revision INTEGER,
+  outcome TEXT NOT NULL,            -- 'applied' | 'stale' | 'needs_review' | 'noop'
+  new_availability TEXT,            -- NULL when unchanged
+  fresh_evidence_alias TEXT,        -- populated only by human reverifyTopic()
+  PRIMARY KEY (workspace, scope, event_id, generation_id),
+  FOREIGN KEY (workspace, scope, event_id) REFERENCES team_lifecycle_events(workspace, scope, event_id)
+);
+CREATE INDEX IF NOT EXISTS team_lifecycle_outcomes_gen ON team_lifecycle_outcomes(workspace, generation_id);
+
+-- Persisted ordering watermarks per generation (survives restarts; deleted on #52 purge).
+CREATE TABLE IF NOT EXISTS team_topic_watermarks (
+  workspace TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  generation_id TEXT NOT NULL,
+  last_source_seq INTEGER NOT NULL DEFAULT 0,
+  last_verified_rev TEXT,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (workspace, scope, generation_id)
+);
+
+-- Binding-level invalidation watermarks (covers pending base=0 proposals with no current row yet).
+CREATE TABLE IF NOT EXISTS team_evidence_watermarks (
+  workspace TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  alias TEXT NOT NULL,
+  invalidated_seq INTEGER NOT NULL DEFAULT 0,
+  invalidated_at INTEGER,
+  PRIMARY KEY (workspace, scope, alias)
 );
 ```
 
-Every transition executes inside one synchronous write transaction (`atomic(db, true, ...)`):
+### Multi-scope & multi-topic delivery
+
+- A single external source event (e.g., `gh:1001` PR `#17`) affecting two scopes (`project/fern` and `project/pine`) is delivered **separately per scope** using each scope's own same-scope alias (#42) and its own `(workspace, scope, event_id)` ledger row.
+- Within one scope, a single event affecting multiple topics writes one row per affected `generation_id` in `team_lifecycle_outcomes` (never a single scalar `target_id`).
+- **Event ID reuse guard:** Replaying `(workspace, scope, event_id)` with the **same `payload_hash`** returns the recorded prior outcomes with status `duplicate` (including after restart). Replaying `(workspace, scope, event_id)` with a **different `payload_hash`** fails closed with `TeamError("conflict")` — it never returns an unrelated prior outcome.
+- **Coordination with #52 deletion recovery:** Purging `generation_id` removes its rows from `team_lifecycle_outcomes` and `team_topic_watermarks` using `(workspace, generation_id)`, then prunes any parent `team_lifecycle_events` row that has zero remaining outcome rows.
+
+### Transaction flow (`applyLifecycleEvent`)
+
+Every call executes inside one synchronous write transaction (`atomic(db, true, ...)`):
 1. Verify `allows(principal, scope, "automate") === true` (fail closed with `TeamError("missing")`).
-2. Check `(workspace, event_id)` in `team_lifecycle_events`: if present, return the recorded outcome immediately (idempotent replay).
-3. Resolve matching current topics exclusively through `team_evidence_registry` (#42) — orphaned legacy aliases are never matched.
-4. Apply the transition, update `team_topics.availability` (never modifying `status='current'` or `revision`), record the audit row in `team_lifecycle_events`, and commit. FTS triggers withdraw non-`active` rows automatically; `rebuildTeamIndex(db)` produces identical visibility.
+2. Check `(workspace, scope, event_id)` in `team_lifecycle_events`:
+   - If present and `payload_hash` matches, return recorded outcomes as `duplicate`.
+   - If present and `payload_hash` differs, throw `TeamError("conflict")`.
+3. Resolve matching registry aliases exclusively through `team_evidence_registry` (#42) — orphaned legacy aliases are never matched.
+4. For invalidation/change events, update `team_evidence_watermarks` for every matched alias (even if no current topic row exists yet).
+5. Apply transitions to matching current topics using persisted `team_topic_watermarks`, update `team_topics.availability` (never modifying `status='current'` or `revision`), insert `team_lifecycle_events` + per-generation `team_lifecycle_outcomes` + updated watermarks, and commit. FTS triggers withdraw non-`active` rows automatically; `rebuildTeamIndex(db)` produces identical visibility.
 
-### Interaction with pending proposals
+### Freshness guard & stale pending proposals
 
-Pending proposals (`status='pending'`) submitted **before** an invalidation event remain `pending` — they are never silently approved, activated, or deleted. Human review must inspect fresh evidence against the updated state before approving.
+Because availability changes leave `revision` unchanged, today's `base === current.revision` check alone is insufficient. `review(approve)` adds an explicit freshness guard inside its write transaction:
+- Reject with `TeamError("conflict")` if `base > 0` and the current topic's `availability !== "active"` (the reviewer must re-verify or propose against fresh evidence).
+- Reject with `TeamError("conflict")` if the proposal's bound evidence alias has an invalidation watermark in `team_evidence_watermarks` (covering **both `base > 0` and `base === 0`** where no current row exists yet).
+
+Both transaction orders are atomic and yield a single current revision matching `rebuildTeamIndex(db)`:
+- **Invalidation first → approval second** (`base = 1` or `base = 0`): `review(approve)` sees non-`active` current availability or the binding invalidation watermark and fails with `TeamError("conflict")`. The pending proposal remains `pending` (never silently activated or deleted).
+- **Approval first → invalidation second** (`base = 1` or `base = 0`): `review(approve)` creates the current row (`rev = base + 1`, `active`); the subsequent invalidation immediately moves that current row to `invalidated` and withdraws it from search/FTS.
 
 ## Transition table
 
-| Event | Target kinds | Precondition / ordering check | New `availability` | Notes |
+| Operation / Event | Target kinds | Precondition / ordering check | New `availability` | Notes |
 | --- | --- | --- | --- | --- |
-| `issue_closed` / `pr_merged` | `working` only | Matching `(repoId, sourceId)`; `decision`/`fact`/`procedure` referencing the same PR stay `active`. | `invalidated` | Concurrent `review(approve)` racing on the same `base` wins or loses atomically; never double-current. |
-| `reopened` | `working` (currently `invalidated`) | Matching `(repoId, sourceId)`; newer sequence than invalidation. | `needs_review` | Requires fresh human confirmation before returning to `active`. |
-| `file_changed` / `file_deleted` | `procedure` | Matching `(repoId, path)`. Late event (`sequence <= verifiedSeq` or verified older ancestor) is recorded `stale` and ignored. `ambiguous` ordering flags `needs_review`. | `needs_review` | Never orders commit SHAs lexically. |
-| `file_renamed` | `procedure` | Matching `(repoId, oldPath)`; mints new alias linking `prior_alias` (#42). | `needs_review` | Leaves historical revision citing old alias immutable. |
-| `episode_expired` | `episode` with explicit `expiresAt` | Injected clock: `expiresAt <= now()`. `expiresAt > now()` is retained. Decisions never expire by age or popularity. | `archived` | Runs in bounded resumable batches; archived rows disappear from reads/FTS. |
-| `reverified` | `needs_review` or `invalidated` | Authorized **human reviewer** (`approve` right, never automation-only) supplies fresh evidence alias + `expectedRevision`. | `active` | Restores visibility atomically; history records trigger and reviewer. |
-| Duplicate `eventId` | Any | Already in `team_lifecycle_events`. | Unchanged | Returns recorded prior outcome (`duplicate`). |
+| `issue_closed` / `pr_merged` | `working` only | Matching `(repoId, sourceId)`; `decision`/`fact`/`procedure` stay `active`. Updates `team_evidence_watermarks`. | `invalidated` | Concurrent approval race covered for `base > 0` and `base === 0`. |
+| `reopened` | `working` (currently `invalidated`) | Matching `(repoId, sourceId)`; `sequence > last_source_seq` (persisted). | `needs_review` | Requires human `reverifyTopic()` before returning to `active`. |
+| `file_changed` / `file_deleted` | `procedure` | Matching `(repoId, path)`. Older `source_seq` or verified ancestor recorded `stale` and ignored. `ambiguous` flags `needs_review`. | `needs_review` | Never compares commit SHAs lexically. |
+| `file_renamed` | `procedure` | Matching `(repoId, oldPath)`; mints new alias linking `prior_alias` (#42). | `needs_review` | Historical revision and old registry alias remain immutable. |
+| `episode_expired` | `episode` with `expiresAt` | Injected clock: `expiresAt <= now()`. `expiresAt > now()` retained. Decisions never expire by age. | `archived` | Bounded resumable batches; withdrawn from reads/FTS. |
+| `reverifyTopic` (human op) | `needs_review` or `invalidated` | `read` + `approve` + `policy.evidence` on `freshEvidenceAlias` + matching `expectedRevision`. **Automation-only denied.** | `active` | Appends fresh alias/reviewer/generation/revision outcome; historical provenance immutable. |
+| Duplicate `(workspace, scope, eventId)` | Any | Same `payload_hash` → `duplicate` (unchanged). Different `payload_hash` → `conflict`. | Unchanged | Enforced durably across restarts. |
 
 ## Ordering rule (no lexical SHA comparison)
 
-- Git commit SHAs are a DAG — **never** compare them lexically (`"a..." < "b..."` is invalid).
-- Accept an automatic state change only when either:
-  1. `ordering.mode === "source_seq"` with `sequence > lastAppliedSeq`, OR
-  2. `ordering.mode === "git_ancestry"` with `verifiedAncestor === true` supplied by the trusted host.
-- When ordering is `ambiguous` (concurrent branches, missing sequence, force-push, unverified graph), **never** automatically assert a new `active` value — flag `needs_review` and require human reconciliation.
+- Git commit SHAs are a DAG — **never** compare SHA strings with `<` / `>`.
+- Accept automatic suppression as `stale` only with:
+  - a trusted monotonic `source_seq` where `eventSeq <= last_source_seq` (persisted in `team_topic_watermarks`), **or**
+  - verified git ancestry (`mode: "git_ancestry"`, `verifiedAncestor: true`) proving the event's commit is an ancestor of the topic's verified commit.
+- If ordering evidence is missing or incomparable (`mode: "ambiguous"`), transition to `needs_review` — never silently keep stale instructions `active` and never silently drop the event.
 
-## Injected clock & expiry boundary (#20)
-
-- Pass `now?: () => number` into the lifecycle/maintenance host options (avoiding hardcoded `Date.now()`).
-- Exact boundary: **`expiresAt <= now()` expires; `expiresAt > now()` stays `active`.**
-- Only `kind === "episode"` with an explicit non-null `expiresAt` qualifies. `decision`, `procedure`, `fact`, and `working` are never expired by age.
-
-## Restart & rebuild invariant
-
-For every transition, `get`, `orient`, `search`, `history`, and `rebuildTeamIndex(db)` must produce identical visibility before and after closing and reopening the database.
-
-Fixtures: [lifecycle-events.json](../../eval/team/fixtures/lifecycle-events.json) · Validator: [team-lifecycle-spec.test.ts](../../test/team-lifecycle-spec.test.ts).
+Fixtures: [lifecycle-events.json](../../eval/team/fixtures/lifecycle-events.json) · Contract model & tests: [team-lifecycle-spec.test.ts](../../test/team-lifecycle-spec.test.ts).
