@@ -127,6 +127,17 @@ Use the same server block in Claude Code (`.mcp.json`) and Cursor (`.cursor/mcp.
 
 Run `node --test test/team-mcp.test.ts` to execute the stdio MCP protocol client suite.
 
+## Task start and finish workflow
+
+The opt-in `memlet/team/workflow` module (`src/team/workflow.ts`) shows how an orchestrator can wire task hooks over either the CLI or stdio MCP client without touching global agent settings:
+
+- `taskStart(client, { taskId, scopes, query?, budget?, limit? })` calls `search` (orientation + ranked summaries) when `query` is provided, or `orient` when omitted.
+- `taskFinish(client, input)` requires an explicit outcome: either `{ outcome: "propose", taskId, proposal }` or `{ outcome: "no_change", taskId, reason }` (zero service calls).
+- Hooks accept only `WorkflowClient` (`orient`, `search`, `get`, `propose`) and can never call `review` or silently approve knowledge.
+- Completion-hook replays are deduplicated by `workflowRequestKey({ taskId, scope, topic, base })` (deterministic UUIDv5-shaped key). Cancellation (`AbortError`) propagates directly. Adapters throw `WorkflowTransientError` to explicitly signal transient transport failures (`retryable: true`); unknown errors default conservatively to `retryable: false`. On a retryable `WorkflowRetryError`, retry with the **same authenticated client identity** and **same `request` key**. Do not switch clients on retry (since idempotency is scoped to `(scope, author, client, request)`).
+
+Run `node eval/team/workflow-example.ts` after `pnpm build` for an offline two-client walkthrough (Client A via stdio MCP with replay + transient `500` retry, reviewer via CLI rejecting a speculative idea and approving a sourced decision, Client B reading accepted knowledge and finishing with `no_change`), reporting total tokens and requests. Run `node --test test/team-workflow.test.ts` to execute the workflow test suite.
+
 ## Contributor checkpoint
 
 1. Pick one unblocked story from [the epic](https://github.com/bergaaberg/memlet/issues/3). Keep transport code outside the embedded entry point. Bring changes to policy, schema, lifecycle or contract back for review.
