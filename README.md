@@ -6,7 +6,7 @@ changed after each conversation by a cheap model whose every proposal is checked
 
 Built for [Dovre](https://dovre.dev) and lightweight SQLite/Cloudflare Workers assistants.
 
-For shared engineering decisions across clients, see the optional [Memlet Team](TEAM.md) entry point. Its first backend is Node SQLite with FTS5.
+For shared engineering decisions across clients, see the optional [Memlet Team](TEAM.md) entry point (Node SQLite with FTS5). See the [Pilot Guide](docs/team/PILOT-GUIDE.md), [Operations Runbook](docs/team/OPERATIONS.md), and [Release Candidate Evidence](docs/team/RELEASE-CANDIDATE.md).
 
 ## The idea
 

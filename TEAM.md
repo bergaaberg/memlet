@@ -1,10 +1,10 @@
 # Memlet Team · adapter contract v1
 
-The optional `memlet/team` entry point shares reviewed decisions across clients. The host owns one trusted SQLite database per workspace. The embedded `memlet` entry point and migrations are independent. This is an in-process API. Network authentication, CLI, MCP and automated expiration are later milestones.
+The optional `memlet/team` entry point shares reviewed decisions across clients. The host owns one trusted SQLite database per workspace. The embedded `memlet` entry point and migrations are independent. The core entry point is an in-process API, with optional HTTP, CLI, stdio MCP, workflow, lifecycle, and maintenance entry points documented below.
 
 ## Start here
 
-Run `pnpm install --frozen-lockfile`, then `pnpm build` and `node eval/team/example.ts`. The [runnable example](eval/team/example.ts) uses three identities and asserts both a denied read and a stale proposal. See the [public types](src/team/contract.ts) for exact field names.
+Run `pnpm install --frozen-lockfile`, then `pnpm build` and `node eval/team/example.ts`. The [runnable example](eval/team/example.ts) uses three identities and asserts both a denied read and a stale proposal. See the [public types](src/team/contract.ts) for exact field names. For pilot reproduction, operations, and release status, see [the pilot guide](docs/team/PILOT-GUIDE.md), [operations & recovery runbook](docs/team/OPERATIONS.md), and [release candidate evidence](docs/team/RELEASE-CANDIDATE.md).
 
 | Backend | Team v1 | Atomicity and search |
 | --- | --- | --- |
