@@ -31,6 +31,10 @@
     "./team/mcp": {
       "types": "./dist/team/mcp.d.ts",
       "default": "./dist/team/mcp.js"
+    },
+    "./team/workflow": {
+      "types": "./dist/team/workflow.d.ts",
+      "default": "./dist/team/workflow.js"
     }
   },
   "bin": {
