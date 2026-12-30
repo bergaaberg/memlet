@@ -86,8 +86,8 @@ export function team(db, identity, policy, pins = []) {
         let observedSourceSeq = 0;
         if (kind === "working" || kind === "procedure") {
             const [wm] = rows(db, `SELECT MAX(last_source_seq) AS maxSeq FROM team_evidence_watermarks
-        WHERE scope=? AND alias=? AND affected_kind=? AND retired=0
-          AND last_event_type NOT IN ('pr_merged', 'issue_closed')`, scope, ref, kind);
+        WHERE scope=? AND alias=? AND affected_kind=? AND retired=0 AND non_seq_dirty=0
+          AND last_event_type IN ('observed', 'reopened')`, scope, ref, kind);
             observedSourceSeq = wm?.maxSeq ?? 0;
         }
         const id = crypto.randomUUID();
@@ -153,9 +153,10 @@ export function team(db, identity, policy, pins = []) {
                 }
                 // Kind- and ordering-scoped evidence watermark check with sticky retirement (covers base=0 and base>0).
                 if (row.kind === "working" || row.kind === "procedure") {
-                    const wms = rows(db, "SELECT retired, last_event_type, last_source_seq FROM team_evidence_watermarks WHERE scope=? AND alias=? AND affected_kind=?", scope, row.ref, row.kind);
+                    const wms = rows(db, "SELECT retired, non_seq_dirty, last_event_type, last_source_seq FROM team_evidence_watermarks WHERE scope=? AND alias=? AND affected_kind=?", scope, row.ref, row.kind);
                     for (const wm of wms) {
                         if (wm.retired === 1 ||
+                            wm.non_seq_dirty === 1 ||
                             (row.kind === "working" &&
                                 (wm.last_event_type === "pr_merged" || wm.last_event_type === "issue_closed")) ||
                             wm.last_source_seq > row.observed_source_seq) {
