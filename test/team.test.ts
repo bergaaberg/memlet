@@ -453,6 +453,10 @@ test("budget reserves room for winning exact hit under pin pressure without subs
   );
 
   // Compute exact winning hit alone without pins.
+  const beforeKey = { scope: key.scope, topic: "pin/before" };
+  const afterKey = { scope: key.scope, topic: "pin/after" };
+  const before = add(beforeKey.scope, beforeKey.topic, "Check migration checklist before editing.");
+  const after = add(afterKey.scope, afterKey.topic, "Run focused tests after each change.");
   const unpinned = team(
     db,
     { actor: "reader", client: "local" },
@@ -511,6 +515,42 @@ test("budget reserves room for winning exact hit under pin pressure without subs
   assert.equal(pinnedWinner.tokens, estimateTokens(pinnedWinner.prompt));
   assert.ok(pinnedWinner.tokens <= 1500);
   assert.ok(!pinnedWinner.prompt.includes("private/"));
+
+  // Pinned winner is reserved only until emitted (never double-counted for later pins).
+  const readerPolicy = {
+    allows: (_: unknown, scope: string, right: string) => right === "read" && (scope === key.scope || scope === "team"),
+    evidence: () => true,
+  };
+  for (const [label, orderedPins, expectedFull, expectedMinusOne] of [
+    ["winner first", [key, afterKey], [projLong.id, after.id], [projLong.id]],
+    ["winner in the middle", [beforeKey, key, afterKey], [before.id, projLong.id, after.id], [before.id, projLong.id]],
+  ] as const) {
+    const r = team(db, { actor: "reader", client: "local" }, readerPolicy, orderedPins);
+    const scopes = [key.scope, "team"];
+    const fullBudget = r.orient({ scopes }).tokens;
+
+    const full = r.search({ scopes, query: key.topic, limit: 1, budget: fullBudget });
+    assert.deepEqual(
+      full.orientation.map((h) => h.id),
+      expectedFull,
+      `${label} at full orientation budget`,
+    );
+    assert.deepEqual(full.results, [], `${label} at full budget should not duplicate winner in results`);
+    assert.equal(full.tokens, estimateTokens(full.prompt), `${label} at full budget token cost`);
+    assert.equal(full.tokens, fullBudget, `${label} at full budget matches orient cost`);
+
+    const minusOne = r.search({ scopes, query: key.topic, limit: 1, budget: fullBudget - 1 });
+    assert.deepEqual(
+      minusOne.orientation.map((h) => h.id),
+      expectedMinusOne,
+      `${label} at full orientation budget - 1`,
+    );
+    assert.deepEqual(minusOne.results, [], `${label} at budget - 1 should not duplicate winner in results`);
+    assert.equal(minusOne.tokens, estimateTokens(minusOne.prompt), `${label} at budget - 1 token cost`);
+    assert.ok(minusOne.tokens <= fullBudget - 1, `${label} at budget - 1 respects limit`);
+    const ids = [...minusOne.orientation, ...minusOne.results].map((h) => h.id);
+    assert.equal(new Set(ids).size, ids.length, `${label} at budget - 1 deduplicates ids`);
+  }
   db.close();
 });
 
