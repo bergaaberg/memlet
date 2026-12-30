@@ -32,6 +32,74 @@ export type RegisterEvidenceInput = {
 };
 
 export type TrackerEventType = "issue_closed" | "pr_merged" | "reopened";
+export type FileEventType = "file_changed" | "file_deleted" | "file_renamed";
+export type LifecycleEventType = TrackerEventType | FileEventType | "reverified" | "episode_expired";
+
+export type FileOrderingEvidence =
+  | { mode: "source_seq"; sequence: number }
+  | {
+      mode: "git_ancestry";
+      rev: string;
+      supersedesRev: string;
+      verifiedAncestor: true;
+      relation: "event_is_older_ancestor" | "event_descends_from_verified";
+    }
+  | { mode: "ambiguous"; rev: string };
+
+export type FileEvent = {
+  workspace: string;
+  scope: string;
+  eventId: string;
+  eventType: FileEventType;
+  source: {
+    repoId: string;
+    path: string;
+    newPath?: string;
+    newAlias?: string;
+    newSourceRev?: string;
+  };
+  ordering: FileOrderingEvidence;
+  observedAt: number;
+  reason?: string;
+};
+
+export type ReverifyInput = {
+  workspace: string;
+  scope: string;
+  topic: string;
+  eventId: string;
+  expectedRevision: number;
+  freshEvidenceAlias: string;
+  verifiedSourceSeq?: number;
+  observedAt: number;
+  reason?: string;
+};
+
+export type ReverifyResult = {
+  workspace: string;
+  scope: string;
+  eventId: string;
+  eventType: "reverified";
+  status: "processed" | "duplicate";
+  generationId: string;
+  revision: number;
+  availability: RecordView["availability"];
+  freshEvidenceAlias: string;
+  appliedAt: number;
+};
+
+export type LifecycleHistoryEntry = {
+  eventId: string;
+  eventType: LifecycleEventType;
+  actor: string;
+  generationId: string;
+  revision: number | null;
+  outcome: LifecycleOutcome["outcome"];
+  newAvailability: RecordView["availability"] | null;
+  freshEvidenceAlias: string | null;
+  observedAt: number;
+  appliedAt: number;
+};
 
 export type TrackerEvent = {
   workspace: string;
@@ -63,7 +131,7 @@ export type LifecycleResult = {
   workspace: string;
   scope: string;
   eventId: string;
-  eventType: TrackerEventType;
+  eventType: LifecycleEventType;
   status: "processed" | "duplicate";
   outcomes: LifecycleOutcome[];
   appliedAt: number;
@@ -73,7 +141,7 @@ export type LifecycleLogEntry = {
   workspace: string;
   scope: string;
   eventId: string;
-  eventType: TrackerEventType;
+  eventType: LifecycleEventType;
   actor: string;
   status: "processed" | "duplicate";
   outcomeCount: number;
@@ -553,4 +621,622 @@ export function applyTrackerEvent(
   });
 
   return result;
+}
+
+/**
+ * Host-only pure handler for normalized file change/deletion/rename events (#19, ADR-lifecycle-events.md).
+ * Requires the explicit `automate` grant on the target scope. Never exposed on MCP, CLI, or HTTP.
+ */
+export function applyFileEvent(
+  db: TeamDatabase,
+  identity: Principal,
+  policy: Policy,
+  event: FileEvent,
+  options: LifecycleOptions = {},
+): LifecycleResult {
+  checkBackend(db);
+  const principal = Object.freeze({ actor: label(identity.actor), client: label(identity.client) });
+  shape(event, "workspace scope eventId eventType source ordering observedAt reason");
+  const workspace = label(event.workspace);
+  const scope = label(event.scope);
+  if (policy.allows(principal, scope, "automate") !== true) {
+    throw new TeamError("missing");
+  }
+
+  const eventId = requestKey(event.eventId);
+  const eventType = event.eventType;
+  valid(eventType === "file_changed" || eventType === "file_deleted" || eventType === "file_renamed");
+
+  shape(event.source, "repoId path newPath newAlias newSourceRev");
+  const repoId = event.source.repoId;
+  valid(typeof repoId === "string" && REPO_RE.test(repoId) && !looksSecret(repoId) && !hasCredentialPattern(repoId));
+  const path = event.source.path;
+  valid(typeof path === "string" && isValidRepoPath(path) && !hasCredentialPattern(path));
+
+  let newPath: string | null = null;
+  let newAlias: string | null = null;
+  let newSourceRev: string | null = null;
+  if (eventType === "file_renamed") {
+    valid(typeof event.source.newPath === "string" && isValidRepoPath(event.source.newPath) && !hasCredentialPattern(event.source.newPath));
+    newPath = event.source.newPath;
+    if (event.source.newAlias !== undefined) {
+      newAlias = label(event.source.newAlias);
+    }
+    if (event.source.newSourceRev !== undefined) {
+      valid(typeof event.source.newSourceRev === "string" && SHA_RE.test(event.source.newSourceRev));
+      newSourceRev = event.source.newSourceRev;
+    }
+  } else {
+    valid(
+      event.source.newPath === undefined &&
+        event.source.newAlias === undefined &&
+        event.source.newSourceRev === undefined,
+    );
+  }
+
+  const ordering = event.ordering;
+  valid(ordering && typeof ordering === "object" && !Array.isArray(ordering));
+  let eventSeq: number | null = null;
+  if (ordering.mode === "source_seq") {
+    shape(ordering, "mode sequence");
+    eventSeq = integer(ordering.sequence, 1);
+  } else if (ordering.mode === "git_ancestry") {
+    shape(ordering, "mode rev supersedesRev verifiedAncestor relation");
+    valid(
+      typeof ordering.rev === "string" &&
+        SHA_RE.test(ordering.rev) &&
+        typeof ordering.supersedesRev === "string" &&
+        SHA_RE.test(ordering.supersedesRev) &&
+        ordering.verifiedAncestor === true &&
+        (ordering.relation === "event_is_older_ancestor" || ordering.relation === "event_descends_from_verified"),
+    );
+  } else if (ordering.mode === "ambiguous") {
+    shape(ordering, "mode rev");
+    valid(typeof ordering.rev === "string" && SHA_RE.test(ordering.rev));
+  } else {
+    throw new TeamError("invalid");
+  }
+
+  const observedAt = integer(event.observedAt, 0);
+  if (event.reason !== undefined) {
+    prose(event.reason);
+  }
+
+  const payloadHash = sha256Hex(
+    JSON.stringify([
+      "memlet-lifecycle-v1",
+      eventType,
+      "file",
+      repoId,
+      path,
+      newPath,
+      newAlias,
+      newSourceRev,
+      ordering,
+    ]),
+  );
+
+  const now = options.now ?? Date.now;
+  const isRetirement = eventType === "file_deleted" || eventType === "file_renamed";
+
+  const result = atomic(db, true, (): LifecycleResult => {
+    const existing = rows<{ payload_hash: string; applied_at: number }>(
+      db,
+      "SELECT payload_hash, applied_at FROM team_lifecycle_events WHERE workspace=? AND scope=? AND event_id=?",
+      workspace,
+      scope,
+      eventId,
+    )[0];
+    if (existing) {
+      if (existing.payload_hash !== payloadHash) {
+        throw new TeamError("conflict");
+      }
+      const priorOutcomes = rows<{
+        generation_id: string;
+        revision: number | null;
+        outcome: LifecycleOutcome["outcome"];
+        new_availability: RecordView["availability"] | null;
+        fresh_evidence_alias: string | null;
+      }>(
+        db,
+        `SELECT generation_id, revision, outcome, new_availability, fresh_evidence_alias
+        FROM team_lifecycle_outcomes
+        WHERE workspace=? AND scope=? AND event_id=?
+        ORDER BY generation_id ASC`,
+        workspace,
+        scope,
+        eventId,
+      ).map((o) => ({
+        generationId: o.generation_id,
+        revision: o.revision,
+        outcome: o.outcome,
+        newAvailability: o.new_availability,
+        freshEvidenceAlias: o.fresh_evidence_alias,
+      }));
+      return {
+        workspace,
+        scope,
+        eventId,
+        eventType,
+        status: "duplicate",
+        outcomes: priorOutcomes,
+        appliedAt: existing.applied_at,
+      };
+    }
+
+    const appliedAt = now();
+    const matchedBindings = rows<{ alias: string; source_rev: string | null }>(
+      db,
+      `SELECT alias, source_rev FROM team_evidence_registry
+      WHERE workspace=? AND scope=? AND source_type='file' AND repo_id=? AND path=?
+      ORDER BY created ASC, alias ASC`,
+      workspace,
+      scope,
+      repoId,
+      path,
+    );
+    const matchingMap = new Map(matchedBindings.map((b) => [b.alias, b.source_rev]));
+
+    // On file_renamed, mint the new registry alias linking prior_alias even when zero current topic rows exist.
+    if (eventType === "file_renamed" && matchedBindings.length > 0 && newAlias && newPath) {
+      const prior = matchedBindings[matchedBindings.length - 1]!;
+      const revForNew =
+        newSourceRev ?? (ordering.mode === "source_seq" ? prior.source_rev : ordering.rev);
+      valid(typeof revForNew === "string" && SHA_RE.test(revForNew));
+      const existingNew = rows<{
+        source_type: EvidenceSourceType;
+        repo_id: string;
+        path: string | null;
+        source_rev: string | null;
+        prior_alias: string | null;
+      }>(
+        db,
+        "SELECT source_type, repo_id, path, source_rev, prior_alias FROM team_evidence_registry WHERE workspace=? AND scope=? AND alias=?",
+        workspace,
+        scope,
+        newAlias,
+      )[0];
+      if (existingNew) {
+        if (
+          existingNew.source_type !== "file" ||
+          existingNew.repo_id !== repoId ||
+          existingNew.path !== newPath ||
+          existingNew.source_rev !== revForNew ||
+          existingNew.prior_alias !== prior.alias
+        ) {
+          throw new TeamError("conflict");
+        }
+      } else {
+        const legacy = rows<{ hit: number }>(
+          db,
+          "SELECT 1 AS hit FROM team_topics WHERE scope=? AND ref=? LIMIT 1",
+          scope,
+          newAlias,
+        )[0];
+        if (legacy) throw new TeamError("conflict");
+        db.prepare(
+          `INSERT INTO team_evidence_registry
+          (workspace, scope, alias, source_type, repo_id, source_id, path, source_rev, prior_alias, created)
+          VALUES (?, ?, ?, 'file', ?, NULL, ?, ?, ?, ?)`,
+        ).run(workspace, scope, newAlias, repoId, newPath, revForNew, prior.alias, appliedAt);
+      }
+    }
+
+    // Update kind- and ordering-scoped evidence watermarks even when zero current rows exist yet.
+    // Advance (last_event_type, last_source_seq) together only when eventSeq > last_source_seq; keep retirement sticky.
+    for (const alias of matchingMap.keys()) {
+      const curWm = rows<{ last_source_seq: number; retired: number }>(
+        db,
+        `SELECT last_source_seq, retired FROM team_evidence_watermarks
+        WHERE workspace=? AND scope=? AND alias=? AND affected_kind='procedure'`,
+        workspace,
+        scope,
+        alias,
+      )[0];
+      if (!curWm) {
+        db.prepare(
+          `INSERT INTO team_evidence_watermarks
+          (workspace, scope, alias, affected_kind, last_event_type, last_source_seq, retired, updated_at)
+          VALUES (?, ?, ?, 'procedure', ?, ?, ?, ?)`,
+        ).run(workspace, scope, alias, eventType, eventSeq ?? 0, isRetirement ? 1 : 0, appliedAt);
+      } else if (eventSeq !== null && eventSeq > curWm.last_source_seq) {
+        db.prepare(
+          `UPDATE team_evidence_watermarks
+          SET last_event_type=?, last_source_seq=?, retired=?, updated_at=?
+          WHERE workspace=? AND scope=? AND alias=? AND affected_kind='procedure'`,
+        ).run(eventType, eventSeq, curWm.retired === 1 || isRetirement ? 1 : 0, appliedAt, workspace, scope, alias);
+      } else if (isRetirement && curWm.retired !== 1) {
+        db.prepare(
+          `UPDATE team_evidence_watermarks
+          SET retired=1, updated_at=?
+          WHERE workspace=? AND scope=? AND alias=? AND affected_kind='procedure'`,
+        ).run(appliedAt, workspace, scope, alias);
+      }
+    }
+
+    const outcomes: LifecycleOutcome[] = [];
+    if (matchingMap.size > 0) {
+      const currentRows = rows<{
+        seq: number;
+        generation_id: string;
+        kind: TopicKind;
+        revision: number;
+        availability: RecordView["availability"];
+        ref: string;
+      }>(
+        db,
+        "SELECT seq, generation_id, kind, revision, availability, ref FROM team_topics WHERE scope=? AND status='current' ORDER BY seq ASC",
+        scope,
+      );
+
+      for (const row of currentRows) {
+        const wm = rows<{
+          effective_evidence_alias: string | null;
+          effective_evidence_revision: number | null;
+          last_source_seq: number;
+          last_verified_rev: string | null;
+        }>(
+          db,
+          `SELECT effective_evidence_alias, effective_evidence_revision, last_source_seq, last_verified_rev
+          FROM team_topic_watermarks
+          WHERE workspace=? AND scope=? AND generation_id=?`,
+          workspace,
+          scope,
+          row.generation_id,
+        )[0];
+
+        const effectiveAlias =
+          wm && wm.effective_evidence_alias && wm.effective_evidence_revision === row.revision
+            ? wm.effective_evidence_alias
+            : row.ref;
+        if (!matchingMap.has(effectiveAlias)) continue;
+
+        if (row.kind !== "procedure") {
+          outcomes.push({
+            generationId: row.generation_id,
+            revision: row.revision,
+            outcome: "noop",
+            newAvailability: row.availability,
+            freshEvidenceAlias: null,
+          });
+          continue;
+        }
+
+        const lastSeq = wm?.last_source_seq ?? 0;
+        const verifiedRev = wm?.last_verified_rev ?? matchingMap.get(effectiveAlias) ?? null;
+
+        let isStale = false;
+        if (ordering.mode === "source_seq") {
+          if (eventSeq! <= lastSeq) isStale = true;
+        } else if (ordering.mode === "git_ancestry") {
+          if (
+            ordering.rev === verifiedRev ||
+            (ordering.supersedesRev === verifiedRev && ordering.relation === "event_is_older_ancestor")
+          ) {
+            isStale = true;
+          }
+        }
+        // mode === "ambiguous" never suppresses as stale; always flags needs_review.
+
+        if (isStale) {
+          outcomes.push({
+            generationId: row.generation_id,
+            revision: row.revision,
+            outcome: "stale",
+            newAvailability: row.availability,
+            freshEvidenceAlias: null,
+          });
+          continue;
+        }
+
+        db.prepare("UPDATE team_topics SET availability='needs_review' WHERE seq=?").run(row.seq);
+        const nextSeq = eventSeq !== null ? Math.max(lastSeq, eventSeq) : lastSeq;
+        if (wm) {
+          db.prepare(
+            "UPDATE team_topic_watermarks SET last_source_seq=?, updated_at=? WHERE workspace=? AND scope=? AND generation_id=?",
+          ).run(nextSeq, appliedAt, workspace, scope, row.generation_id);
+        } else {
+          db.prepare(
+            `INSERT INTO team_topic_watermarks
+            (workspace, scope, generation_id, effective_evidence_alias, effective_evidence_revision, last_source_seq, last_verified_rev, updated_at)
+            VALUES (?, ?, ?, NULL, NULL, ?, ?, ?)`,
+          ).run(workspace, scope, row.generation_id, nextSeq, verifiedRev, appliedAt);
+        }
+
+        outcomes.push({
+          generationId: row.generation_id,
+          revision: row.revision,
+          outcome: "needs_review",
+          newAvailability: "needs_review",
+          freshEvidenceAlias: null,
+        });
+      }
+    }
+
+    db.prepare(
+      `INSERT INTO team_lifecycle_events
+      (workspace, scope, event_id, payload_hash, event_type, actor, observed_at, applied_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(workspace, scope, eventId, payloadHash, eventType, principal.actor, observedAt, appliedAt);
+
+    const insertOutcome = db.prepare(
+      `INSERT INTO team_lifecycle_outcomes
+      (workspace, scope, event_id, generation_id, revision, outcome, new_availability, fresh_evidence_alias)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const o of outcomes) {
+      insertOutcome.run(
+        workspace,
+        scope,
+        eventId,
+        o.generationId,
+        o.revision,
+        o.outcome,
+        o.newAvailability,
+        o.freshEvidenceAlias,
+      );
+    }
+
+    return {
+      workspace,
+      scope,
+      eventId,
+      eventType,
+      status: "processed",
+      outcomes,
+      appliedAt,
+    };
+  });
+
+  options.onEvent?.({
+    workspace: result.workspace,
+    scope: result.scope,
+    eventId: result.eventId,
+    eventType: result.eventType,
+    actor: principal.actor,
+    status: result.status,
+    outcomeCount: result.outcomes.length,
+    appliedAt: result.appliedAt,
+  });
+
+  return result;
+}
+
+/**
+ * Separate human reviewer operation to re-verify a needs_review/invalidated topic against fresh registered evidence (#19).
+ * Requires `read` + `approve` + `policy.evidence`. Automation-only principals are denied.
+ */
+export function reverifyTopic(
+  db: TeamDatabase,
+  identity: Principal,
+  policy: Policy,
+  input: ReverifyInput,
+  options: LifecycleOptions = {},
+): ReverifyResult {
+  checkBackend(db);
+  const principal = Object.freeze({ actor: label(identity.actor), client: label(identity.client) });
+  shape(input, "workspace scope topic eventId expectedRevision freshEvidenceAlias verifiedSourceSeq observedAt reason");
+  const workspace = label(input.workspace);
+  const scope = label(input.scope);
+  const topic = label(input.topic);
+  const eventId = requestKey(input.eventId);
+  const expectedRevision = integer(input.expectedRevision, 1);
+  const freshEvidenceAlias = label(input.freshEvidenceAlias);
+  const verifiedSourceSeq = input.verifiedSourceSeq === undefined ? undefined : integer(input.verifiedSourceSeq, 0);
+  const observedAt = integer(input.observedAt, 0);
+  if (input.reason !== undefined) {
+    prose(input.reason);
+  }
+
+  if (
+    policy.allows(principal, scope, "read") !== true ||
+    policy.allows(principal, scope, "approve") !== true ||
+    policy.evidence(principal, { scope, ref: freshEvidenceAlias }) !== true
+  ) {
+    throw new TeamError("missing");
+  }
+
+  const payloadHash = sha256Hex(
+    JSON.stringify([
+      "memlet-reverify-v1",
+      topic,
+      expectedRevision,
+      freshEvidenceAlias,
+      verifiedSourceSeq ?? null,
+    ]),
+  );
+
+  const now = options.now ?? Date.now;
+
+  const result = atomic(db, true, (): ReverifyResult => {
+    const existing = rows<{ payload_hash: string; applied_at: number }>(
+      db,
+      "SELECT payload_hash, applied_at FROM team_lifecycle_events WHERE workspace=? AND scope=? AND event_id=?",
+      workspace,
+      scope,
+      eventId,
+    )[0];
+    if (existing) {
+      if (existing.payload_hash !== payloadHash) {
+        throw new TeamError("conflict");
+      }
+      const prior = rows<{ generation_id: string; revision: number; new_availability: RecordView["availability"]; fresh_evidence_alias: string }>(
+        db,
+        `SELECT generation_id, revision, new_availability, fresh_evidence_alias
+        FROM team_lifecycle_outcomes WHERE workspace=? AND scope=? AND event_id=?`,
+        workspace,
+        scope,
+        eventId,
+      )[0];
+      if (!prior) throw new TeamError("conflict");
+      return {
+        workspace,
+        scope,
+        eventId,
+        eventType: "reverified",
+        status: "duplicate",
+        generationId: prior.generation_id,
+        revision: prior.revision,
+        availability: prior.new_availability,
+        freshEvidenceAlias: prior.fresh_evidence_alias,
+        appliedAt: existing.applied_at,
+      };
+    }
+
+    const freshBinding = rows<{ source_rev: string | null }>(
+      db,
+      "SELECT source_rev FROM team_evidence_registry WHERE workspace=? AND scope=? AND alias=?",
+      workspace,
+      scope,
+      freshEvidenceAlias,
+    )[0];
+    if (!freshBinding) {
+      throw new TeamError("invalid");
+    }
+
+    const current = rows<{
+      seq: number;
+      generation_id: string;
+      revision: number;
+      availability: RecordView["availability"];
+    }>(
+      db,
+      "SELECT seq, generation_id, revision, availability FROM team_topics WHERE scope=? AND topic=? AND status='current'",
+      scope,
+      topic,
+    )[0];
+    if (!current || current.revision !== expectedRevision) {
+      throw new TeamError("conflict");
+    }
+    if (current.availability !== "needs_review" && current.availability !== "invalidated") {
+      throw new TeamError("conflict");
+    }
+
+    const appliedAt = now();
+    db.prepare("UPDATE team_topics SET availability='active' WHERE seq=?").run(current.seq);
+
+    // Persist revision-scoped effective verified alias without rewriting historical ref/author/reviewer.
+    const wm = rows<{ last_source_seq: number }>(
+      db,
+      "SELECT last_source_seq FROM team_topic_watermarks WHERE workspace=? AND scope=? AND generation_id=?",
+      workspace,
+      scope,
+      current.generation_id,
+    )[0];
+    const nextSeq = verifiedSourceSeq !== undefined ? Math.max(wm?.last_source_seq ?? 0, verifiedSourceSeq) : (wm?.last_source_seq ?? 0);
+    if (wm) {
+      db.prepare(
+        `UPDATE team_topic_watermarks
+        SET effective_evidence_alias=?, effective_evidence_revision=?, last_source_seq=?, last_verified_rev=?, updated_at=?
+        WHERE workspace=? AND scope=? AND generation_id=?`,
+      ).run(freshEvidenceAlias, current.revision, nextSeq, freshBinding.source_rev, appliedAt, workspace, scope, current.generation_id);
+    } else {
+      db.prepare(
+        `INSERT INTO team_topic_watermarks
+        (workspace, scope, generation_id, effective_evidence_alias, effective_evidence_revision, last_source_seq, last_verified_rev, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(workspace, scope, current.generation_id, freshEvidenceAlias, current.revision, nextSeq, freshBinding.source_rev, appliedAt);
+    }
+
+    db.prepare(
+      `INSERT INTO team_lifecycle_events
+      (workspace, scope, event_id, payload_hash, event_type, actor, observed_at, applied_at)
+      VALUES (?, ?, ?, ?, 'reverified', ?, ?, ?)`,
+    ).run(workspace, scope, eventId, payloadHash, principal.actor, observedAt, appliedAt);
+
+    db.prepare(
+      `INSERT INTO team_lifecycle_outcomes
+      (workspace, scope, event_id, generation_id, revision, outcome, new_availability, fresh_evidence_alias)
+      VALUES (?, ?, ?, ?, ?, 'applied', 'active', ?)`,
+    ).run(workspace, scope, eventId, current.generation_id, current.revision, freshEvidenceAlias);
+
+    return {
+      workspace,
+      scope,
+      eventId,
+      eventType: "reverified",
+      status: "processed",
+      generationId: current.generation_id,
+      revision: current.revision,
+      availability: "active",
+      freshEvidenceAlias,
+      appliedAt,
+    };
+  });
+
+  options.onEvent?.({
+    workspace: result.workspace,
+    scope: result.scope,
+    eventId: result.eventId,
+    eventType: "reverified",
+    actor: principal.actor,
+    status: result.status,
+    outcomeCount: 1,
+    appliedAt: result.appliedAt,
+  });
+
+  return result;
+}
+
+/**
+ * Read append-only lifecycle transition history for a topic, redacting freshEvidenceAlias when unauthorized.
+ */
+export function lifecycleHistory(
+  db: TeamDatabase,
+  identity: Principal,
+  policy: Policy,
+  input: { workspace: string; scope: string; topic: string; limit?: number },
+): LifecycleHistoryEntry[] {
+  checkBackend(db);
+  const principal = Object.freeze({ actor: label(identity.actor), client: label(identity.client) });
+  shape(input, "workspace scope topic limit");
+  const workspace = label(input.workspace);
+  const scope = label(input.scope);
+  const topic = label(input.topic);
+  const limit = integer(input.limit ?? 50, 1, 100);
+  if (policy.allows(principal, scope, "read") !== true) {
+    throw new TeamError("missing");
+  }
+  return rows<{
+    event_id: string;
+    event_type: LifecycleEventType;
+    actor: string;
+    generation_id: string;
+    revision: number | null;
+    outcome: LifecycleOutcome["outcome"];
+    new_availability: RecordView["availability"] | null;
+    fresh_evidence_alias: string | null;
+    observed_at: number;
+    applied_at: number;
+  }>(
+    db,
+    `SELECT e.event_id, e.event_type, e.actor, o.generation_id, o.revision, o.outcome, o.new_availability,
+            o.fresh_evidence_alias, e.observed_at, e.applied_at
+    FROM team_lifecycle_outcomes o
+    JOIN team_lifecycle_events e
+      ON e.workspace = o.workspace AND e.scope = o.scope AND e.event_id = o.event_id
+    WHERE o.workspace=? AND o.scope=?
+      AND o.generation_id IN (SELECT DISTINCT generation_id FROM team_topics WHERE scope=? AND topic=?)
+    ORDER BY e.applied_at DESC, e.rowid DESC
+    LIMIT ?`,
+    workspace,
+    scope,
+    scope,
+    topic,
+    limit,
+  ).map((r) => ({
+    eventId: r.event_id,
+    eventType: r.event_type,
+    actor: r.actor,
+    generationId: r.generation_id,
+    revision: r.revision,
+    outcome: r.outcome,
+    newAvailability: r.new_availability,
+    freshEvidenceAlias:
+      r.fresh_evidence_alias && policy.evidence(principal, { scope, ref: r.fresh_evidence_alias }) === true
+        ? r.fresh_evidence_alias
+        : null,
+    observedAt: r.observed_at,
+    appliedAt: r.applied_at,
+  }));
 }

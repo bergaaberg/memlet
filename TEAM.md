@@ -145,6 +145,8 @@ Run `node eval/team/workflow-example.ts` after `pnpm build` for an offline two-c
 
 - `registerEvidence(db, input)` registers immutable same-workspace, same-scope aliases in `team_evidence_registry` without weakening `looksSecret()` or `label()`, enforcing credential checks, `prior_alias` integrity, and legacy anti-hijack rules.
 - `applyTrackerEvent(db, identity, policy, event, options?)` requires the explicit `automate` right on the target scope (never exposed over HTTP, CLI, or MCP). It invalidates only linked `working` state (`decision`/`fact`/`procedure` stay `active`), moves reopened working state to `needs_review`, deduplicates replays via `(workspace, scope, event_id)` + `payload_hash`, preserves persisted ordering watermarks across restarts, and emits redacted event-identity logs via `onEvent`.
+- `applyFileEvent(db, identity, policy, event, options?)` requires `automate` and flags matching `procedure` entries to `needs_review` on `file_changed`, `file_deleted`, and `file_renamed` (using `source_seq`, verified `git_ancestry`, or fail-safe `ambiguous` ordering — never lexical SHA comparison), preserving old aliases immutably and keeping alias retirement sticky.
+- `reverifyTopic(db, identity, policy, input, options?)` is a separate human reviewer operation (`read` + `approve` + `policy.evidence`; automation-only denied) that restores a `needs_review`/`invalidated` topic against a registered fresh alias without rewriting historical provenance. `lifecycleHistory(...)` returns the append-only trigger and reviewer trail (redacting unauthorized aliases).
 
 ## Contributor checkpoint
 
