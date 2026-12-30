@@ -58,7 +58,7 @@ export function team(db, identity, policy, pins = []) {
     const current = ({ scope, topic }) => rows(db, "SELECT * FROM team_topics WHERE scope=? AND topic=? AND status='current'", scope, topic)[0];
     // Also used by restore, within the caller's transaction.
     function submit(input, restoredFrom = null) {
-        shape(input, "scope topic summary kind source base request");
+        shape(input, "scope topic summary kind source base request observedSourceSeq");
         key(input, "propose");
         const { scope, topic, kind, source } = input;
         shape(source, "scope ref");
@@ -66,7 +66,7 @@ export function team(db, identity, policy, pins = []) {
         const ref = label(source.ref);
         if (!visible(scope, ref))
             throw new TeamError("missing");
-        const request = requestKey(input.request), summary = prose(input.summary), base = integer(input.base);
+        const request = requestKey(input.request), summary = prose(input.summary), base = integer(input.base), observedSourceSeq = input.observedSourceSeq === undefined ? 0 : integer(input.observedSourceSeq, 0);
         const prior = rows(db, "SELECT * FROM team_topics WHERE scope=? AND author=? AND client=? AND request=?", scope, actor, client, request)[0];
         if (prior) {
             match(prior.topic === topic &&
@@ -74,17 +74,21 @@ export function team(db, identity, policy, pins = []) {
                 prior.ref === ref &&
                 prior.summary === summary &&
                 prior.base === base &&
-                prior.restoredFrom === restoredFrom);
+                prior.restoredFrom === restoredFrom &&
+                prior.observed_source_seq === observedSourceSeq);
             return view(prior);
         }
-        match((current(input)?.revision ?? 0) === base);
+        const cur = current(input);
+        match((cur?.revision ?? 0) === base);
         const [queue] = rows(db, "SELECT count(*) AS n FROM team_topics WHERE scope=? AND author=? AND status='pending'", scope, actor);
         if (queue.n >= 100)
             throw new TeamError("full");
         const id = crypto.randomUUID();
+        const generationId = cur ? cur.generation_id : crypto.randomUUID();
+        const baseAvailability = cur ? cur.availability : "active";
         db.prepare(`INSERT INTO team_topics
-      (id,scope,topic,kind,summary,sourceScope,ref,author,client,request,created,base,restoredFrom,status)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')`).run(id, scope, topic, kind, summary, scope, ref, actor, client, request, Date.now(), base, restoredFrom);
+      (id,generation_id,scope,topic,kind,summary,sourceScope,ref,author,client,request,created,base,restoredFrom,observed_source_seq,base_availability,status)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')`).run(id, generationId, scope, topic, kind, summary, scope, ref, actor, client, request, Date.now(), base, restoredFrom, observedSourceSeq, baseAvailability);
         return view(byId(scope, id));
     }
     return {
@@ -119,13 +123,33 @@ export function team(db, identity, policy, pins = []) {
                 match(row.reviewer === actor && row.reason === reason && (row.status !== "rejected") === accept);
                 return view(row);
             }
+            const now = Date.now();
             if (accept) {
                 if (!visible(row.sourceScope, row.ref))
                     throw new TeamError("missing");
-                match((current(row)?.revision ?? 0) === row.base);
+                const cur = current(row);
+                match((cur?.revision ?? 0) === row.base);
+                // Block stale proposals whose current revision changed availability since submission.
+                if (cur && cur.availability !== row.base_availability)
+                    throw new TeamError("conflict");
+                // Kind- and ordering-scoped evidence watermark check with sticky retirement (covers base=0 and base>0).
+                if (row.kind === "working" || row.kind === "procedure") {
+                    const wms = rows(db, "SELECT retired, last_source_seq FROM team_evidence_watermarks WHERE scope=? AND alias=? AND affected_kind=?", scope, row.ref, row.kind);
+                    for (const wm of wms) {
+                        if (wm.retired === 1 || wm.last_source_seq > row.observed_source_seq) {
+                            throw new TeamError("conflict");
+                        }
+                    }
+                }
                 db.prepare("UPDATE team_topics SET status='superseded' WHERE scope=? AND topic=? AND status='current'").run(scope, row.topic);
             }
-            db.prepare("UPDATE team_topics SET status=?, revision=?, reviewer=?, reason=?, reviewed=? WHERE scope=? AND id=?").run(accept ? "current" : "rejected", accept ? row.base + 1 : null, actor, reason, Date.now(), scope, id);
+            db.prepare("UPDATE team_topics SET status=?, revision=?, reviewer=?, reason=?, reviewed=? WHERE scope=? AND id=?").run(accept ? "current" : "rejected", accept ? row.base + 1 : null, actor, reason, now, scope, id);
+            if (accept) {
+                // Atomically replace any existing generation watermark binding so the prior revision's verified alias cannot override this revision.
+                db.prepare(`UPDATE team_topic_watermarks
+            SET effective_evidence_alias=?, effective_evidence_revision=?, last_source_seq=?, last_verified_rev=NULL, updated_at=?
+            WHERE scope=? AND generation_id=?`).run(row.ref, row.base + 1, row.observed_source_seq, now, scope, row.generation_id);
+            }
             return view(byId(scope, id));
         }),
         get(input) {

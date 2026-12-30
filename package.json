@@ -35,6 +35,10 @@
     "./team/workflow": {
       "types": "./dist/team/workflow.d.ts",
       "default": "./dist/team/workflow.js"
+    },
+    "./team/lifecycle": {
+      "types": "./dist/team/lifecycle.d.ts",
+      "default": "./dist/team/lifecycle.js"
     }
   },
   "bin": {

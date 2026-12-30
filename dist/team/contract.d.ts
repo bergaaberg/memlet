@@ -1,6 +1,6 @@
 export declare const kinds: readonly ["fact", "procedure", "decision", "episode", "working"];
 export type TopicKind = (typeof kinds)[number];
-export type Right = "read" | "propose" | "approve" | "admin";
+export type Right = "read" | "propose" | "approve" | "admin" | "automate";
 export type Principal = {
     actor: string;
     client: string;
@@ -23,6 +23,7 @@ export type Draft = Key & {
     kind: TopicKind;
     summary: string;
     source: Evidence;
+    observedSourceSeq?: number;
 };
 export type Restore = Key & {
     request: string;

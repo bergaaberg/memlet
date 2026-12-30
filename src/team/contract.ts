@@ -1,6 +1,6 @@
 export const kinds = ["fact", "procedure", "decision", "episode", "working"] as const;
 export type TopicKind = (typeof kinds)[number];
-export type Right = "read" | "propose" | "approve" | "admin";
+export type Right = "read" | "propose" | "approve" | "admin" | "automate";
 export type Principal = { actor: string; client: string };
 export type Evidence = { scope: string; ref: string };
 export type Policy = {
@@ -15,6 +15,7 @@ export type Draft = Key & {
   kind: TopicKind;
   summary: string;
   source: Evidence;
+  observedSourceSeq?: number;
 };
 export type Restore = Key & { request: string; base: number; revision: number };
 export type Review = {
