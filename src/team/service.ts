@@ -132,8 +132,8 @@ export function team(db: TeamDatabase, identity: Principal, policy: Policy, pins
       const [wm] = rows<{ maxSeq: number | null }>(
         db,
         `SELECT MAX(last_source_seq) AS maxSeq FROM team_evidence_watermarks
-        WHERE scope=? AND alias=? AND affected_kind=? AND retired=0
-          AND last_event_type NOT IN ('pr_merged', 'issue_closed')`,
+        WHERE scope=? AND alias=? AND affected_kind=? AND retired=0 AND non_seq_dirty=0
+          AND last_event_type IN ('observed', 'reopened')`,
         scope,
         ref,
         kind,
@@ -238,9 +238,14 @@ export function team(db: TeamDatabase, identity: Principal, policy: Policy, pins
           }
           // Kind- and ordering-scoped evidence watermark check with sticky retirement (covers base=0 and base>0).
           if (row.kind === "working" || row.kind === "procedure") {
-            const wms = rows<{ retired: number; last_event_type: string; last_source_seq: number }>(
+            const wms = rows<{
+              retired: number;
+              non_seq_dirty: number;
+              last_event_type: string;
+              last_source_seq: number;
+            }>(
               db,
-              "SELECT retired, last_event_type, last_source_seq FROM team_evidence_watermarks WHERE scope=? AND alias=? AND affected_kind=?",
+              "SELECT retired, non_seq_dirty, last_event_type, last_source_seq FROM team_evidence_watermarks WHERE scope=? AND alias=? AND affected_kind=?",
               scope,
               row.ref,
               row.kind,
@@ -248,6 +253,7 @@ export function team(db: TeamDatabase, identity: Principal, policy: Policy, pins
             for (const wm of wms) {
               if (
                 wm.retired === 1 ||
+                wm.non_seq_dirty === 1 ||
                 (row.kind === "working" &&
                   (wm.last_event_type === "pr_merged" || wm.last_event_type === "issue_closed")) ||
                 wm.last_source_seq > row.observed_source_seq

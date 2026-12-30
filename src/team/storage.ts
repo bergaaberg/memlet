@@ -104,6 +104,18 @@ CREATE TABLE IF NOT EXISTS team_lifecycle_events (
   PRIMARY KEY (workspace, scope, event_id)
 );
 
+CREATE TABLE IF NOT EXISTS team_expiry_batches (
+  workspace TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  batch_id TEXT NOT NULL,
+  cutoff_now INTEGER NOT NULL,
+  retained_count INTEGER NOT NULL,
+  has_more INTEGER NOT NULL CHECK(has_more IN (0, 1)),
+  next_cursor INTEGER,
+  PRIMARY KEY (workspace, scope, batch_id),
+  FOREIGN KEY (workspace, scope, batch_id) REFERENCES team_lifecycle_events(workspace, scope, event_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS team_lifecycle_outcomes (
   workspace TEXT NOT NULL,
   scope TEXT NOT NULL,
@@ -138,6 +150,7 @@ CREATE TABLE IF NOT EXISTS team_evidence_watermarks (
   last_event_type TEXT NOT NULL,
   last_source_seq INTEGER NOT NULL DEFAULT 0,
   retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0, 1)),
+  non_seq_dirty INTEGER NOT NULL DEFAULT 0 CHECK(non_seq_dirty IN (0, 1)),
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (workspace, scope, alias, affected_kind)
 );
@@ -211,6 +224,14 @@ export function migrateTeam(db: TeamDatabase) {
     db.exec(triggers);
     db.exec(generationTriggers);
     db.exec(m5Tables);
+    const wmCols = new Set(
+      rows<{ name: string }>(db, "PRAGMA table_info(team_evidence_watermarks)").map((c) => c.name),
+    );
+    if (!wmCols.has("non_seq_dirty")) {
+      db.exec(
+        "ALTER TABLE team_evidence_watermarks ADD COLUMN non_seq_dirty INTEGER NOT NULL DEFAULT 0 CHECK(non_seq_dirty IN (0, 1));",
+      );
+    }
   });
 }
 // Operator-only recovery, never exposed to agent clients.
