@@ -57,10 +57,12 @@ export type PurgeTarget = {
 export type PurgeInput = {
     workspace: string;
     scope: string;
+    requestId: string;
     target: PurgeTarget;
     confirmation: string;
     dryRun?: boolean;
     fenceEpoch?: number;
+    expectedGenerations?: string[];
 };
 export type PurgeCounts = {
     current: number;
@@ -74,6 +76,7 @@ export type PurgeCounts = {
 };
 export type PurgeResult = {
     dryRun: boolean;
+    status: "preview" | "processed" | "duplicate";
     workspace: string;
     scope: string;
     target: PurgeTarget;

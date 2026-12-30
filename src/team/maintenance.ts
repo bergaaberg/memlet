@@ -1,7 +1,7 @@
 import { TeamError, type Policy, type Principal, type RecordView } from "./contract.ts";
 import { sha256Hex } from "./hash.ts";
 import { atomic, checkBackend, rebuildTeamIndex, rows, type TeamDatabase } from "./storage.ts";
-import { integer, label, shape, valid } from "./validation.ts";
+import { integer, label, requestKey, shape, valid } from "./validation.ts";
 
 export type ExportRecord = RecordView & { generationId: string };
 
@@ -57,10 +57,12 @@ export type PurgeTarget = { kind: "topic"; topic: string } | { kind: "scope" };
 export type PurgeInput = {
   workspace: string;
   scope: string;
+  requestId: string;
   target: PurgeTarget;
   confirmation: string;
   dryRun?: boolean;
   fenceEpoch?: number;
+  expectedGenerations?: string[];
 };
 
 export type PurgeCounts = {
@@ -76,6 +78,7 @@ export type PurgeCounts = {
 
 export type PurgeResult = {
   dryRun: boolean;
+  status: "preview" | "processed" | "duplicate";
   workspace: string;
   scope: string;
   target: PurgeTarget;
@@ -190,51 +193,191 @@ const LIVE_ALIASES_CTE = `
   )
 `;
 
-function cleanupUnreferencedEvidence(db: TeamDatabase, workspace: string): { aliases: number; watermarks: number } {
-  const wmBefore = rows<{ n: number }>(db, "SELECT count(*) AS n FROM team_evidence_watermarks WHERE workspace=?", workspace)[0]!.n;
-  db.prepare(
+type AttributedMetadata = {
+  aliases: { scope: string; alias: string }[];
+  events: { scope: string; eventId: string }[];
+};
+
+function collectAttributedMetadata(
+  db: TeamDatabase,
+  workspace: string,
+  scope: string | null,
+  generationIds: string[],
+): AttributedMetadata {
+  if (generationIds.length === 0) {
+    return { aliases: [], events: [] };
+  }
+  const ph = generationIds.map(() => "?").join(",");
+  const aliasMap = new Map<string, { scope: string; alias: string }>();
+  const addAlias = (s: string, a: string | null) => {
+    if (!a) return;
+    const k = `${s}\0${a}`;
+    if (!aliasMap.has(k)) aliasMap.set(k, { scope: s, alias: a });
+  };
+
+  const topicRows =
+    scope !== null
+      ? rows<{ scope: string; ref: string }>(
+          db,
+          `SELECT DISTINCT scope, ref FROM team_topics WHERE scope=? AND generation_id IN (${ph})`,
+          scope,
+          ...generationIds,
+        )
+      : rows<{ scope: string; ref: string }>(
+          db,
+          `SELECT DISTINCT scope, ref FROM team_topics WHERE generation_id IN (${ph})`,
+          ...generationIds,
+        );
+  for (const r of topicRows) addAlias(r.scope, r.ref);
+
+  const wmRows =
+    scope !== null
+      ? rows<{ scope: string; alias: string | null }>(
+          db,
+          `SELECT DISTINCT scope, effective_evidence_alias AS alias FROM team_topic_watermarks
+          WHERE workspace=? AND scope=? AND generation_id IN (${ph}) AND effective_evidence_alias IS NOT NULL`,
+          workspace,
+          scope,
+          ...generationIds,
+        )
+      : rows<{ scope: string; alias: string | null }>(
+          db,
+          `SELECT DISTINCT scope, effective_evidence_alias AS alias FROM team_topic_watermarks
+          WHERE workspace=? AND generation_id IN (${ph}) AND effective_evidence_alias IS NOT NULL`,
+          workspace,
+          ...generationIds,
+        );
+  for (const r of wmRows) addAlias(r.scope, r.alias);
+
+  const outcomeRows =
+    scope !== null
+      ? rows<{ scope: string; event_id: string; alias: string | null }>(
+          db,
+          `SELECT DISTINCT scope, event_id, fresh_evidence_alias AS alias FROM team_lifecycle_outcomes
+          WHERE workspace=? AND scope=? AND generation_id IN (${ph})`,
+          workspace,
+          scope,
+          ...generationIds,
+        )
+      : rows<{ scope: string; event_id: string; alias: string | null }>(
+          db,
+          `SELECT DISTINCT scope, event_id, fresh_evidence_alias AS alias FROM team_lifecycle_outcomes
+          WHERE workspace=? AND generation_id IN (${ph})`,
+          workspace,
+          ...generationIds,
+        );
+
+  const eventMap = new Map<string, { scope: string; eventId: string }>();
+  for (const r of outcomeRows) {
+    addAlias(r.scope, r.alias);
+    const ek = `${r.scope}\0${r.event_id}`;
+    if (!eventMap.has(ek)) eventMap.set(ek, { scope: r.scope, eventId: r.event_id });
+  }
+
+  // Expand candidate aliases upward along same-(workspace, scope) prior_alias rename chains.
+  const queue = [...aliasMap.values()];
+  for (let i = 0; i < queue.length; i++) {
+    const cur = queue[i]!;
+    const prior = rows<{ prior_alias: string | null }>(
+      db,
+      "SELECT prior_alias FROM team_evidence_registry WHERE workspace=? AND scope=? AND alias=?",
+      workspace,
+      cur.scope,
+      cur.alias,
+    )[0];
+    if (prior?.prior_alias) {
+      const k = `${cur.scope}\0${prior.prior_alias}`;
+      if (!aliasMap.has(k)) {
+        const entry = { scope: cur.scope, alias: prior.prior_alias };
+        aliasMap.set(k, entry);
+        queue.push(entry);
+      }
+    }
+  }
+
+  return { aliases: [...aliasMap.values()], events: [...eventMap.values()] };
+}
+
+function cleanupAttributedEvents(
+  db: TeamDatabase,
+  workspace: string,
+  candidateEvents: { scope: string; eventId: string }[],
+) {
+  if (candidateEvents.length === 0) return;
+  const delEvent = db.prepare(
+    `DELETE FROM team_lifecycle_events
+    WHERE workspace=? AND scope=? AND event_id=?
+      AND NOT EXISTS (
+        SELECT 1 FROM team_lifecycle_outcomes o
+        WHERE o.workspace = team_lifecycle_events.workspace
+          AND o.scope = team_lifecycle_events.scope
+          AND o.event_id = team_lifecycle_events.event_id
+      )`,
+  );
+  for (const ev of candidateEvents) {
+    delEvent.run(workspace, ev.scope, ev.eventId);
+  }
+}
+
+function cleanupAttributedEvidence(
+  db: TeamDatabase,
+  workspace: string,
+  candidateAliases: { scope: string; alias: string }[],
+): { aliases: number; watermarks: number } {
+  if (candidateAliases.length === 0) {
+    return { aliases: 0, watermarks: 0 };
+  }
+
+  const delWm = db.prepare(
     `${LIVE_ALIASES_CTE}
     DELETE FROM team_evidence_watermarks
-    WHERE workspace=?
+    WHERE workspace=? AND scope=? AND alias=?
       AND NOT EXISTS (
         SELECT 1 FROM live_aliases l
         WHERE l.workspace = team_evidence_watermarks.workspace
           AND l.scope = team_evidence_watermarks.scope
           AND l.alias = team_evidence_watermarks.alias
       )`,
-  ).run(workspace, workspace);
-  const wmAfter = rows<{ n: number }>(db, "SELECT count(*) AS n FROM team_evidence_watermarks WHERE workspace=?", workspace)[0]!.n;
-
-  const regBefore = rows<{ n: number }>(db, "SELECT count(*) AS n FROM team_evidence_registry WHERE workspace=?", workspace)[0]!.n;
-  // Delete unreferenced registry entries leaf-first so PRAGMA foreign_keys = ON holds across rename chains.
-  while (true) {
-    const res = db
-      .prepare(
-        `${LIVE_ALIASES_CTE}
-        DELETE FROM team_evidence_registry
-        WHERE workspace=?
-          AND NOT EXISTS (
-            SELECT 1 FROM live_aliases l
-            WHERE l.workspace = team_evidence_registry.workspace
-              AND l.scope = team_evidence_registry.scope
-              AND l.alias = team_evidence_registry.alias
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM team_evidence_registry child
-            WHERE child.workspace = team_evidence_registry.workspace
-              AND child.scope = team_evidence_registry.scope
-              AND child.prior_alias = team_evidence_registry.alias
-          )`,
-      )
-      .run(workspace, workspace) as { changes?: number };
-    if (!res?.changes) break;
+  );
+  let watermarks = 0;
+  for (const c of candidateAliases) {
+    const res = delWm.run(workspace, workspace, c.scope, c.alias) as { changes?: number };
+    watermarks += Number(res?.changes ?? 0);
   }
-  const regAfter = rows<{ n: number }>(db, "SELECT count(*) AS n FROM team_evidence_registry WHERE workspace=?", workspace)[0]!.n;
 
-  return { aliases: regBefore - regAfter, watermarks: wmBefore - wmAfter };
+  // Delete attributed unreferenced registry entries leaf-first so PRAGMA foreign_keys = ON holds across rename chains.
+  const delReg = db.prepare(
+    `${LIVE_ALIASES_CTE}
+    DELETE FROM team_evidence_registry
+    WHERE workspace=? AND scope=? AND alias=?
+      AND NOT EXISTS (
+        SELECT 1 FROM live_aliases l
+        WHERE l.workspace = team_evidence_registry.workspace
+          AND l.scope = team_evidence_registry.scope
+          AND l.alias = team_evidence_registry.alias
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM team_evidence_registry child
+        WHERE child.workspace = team_evidence_registry.workspace
+          AND child.scope = team_evidence_registry.scope
+          AND child.prior_alias = team_evidence_registry.alias
+      )`,
+  );
+  let aliases = 0;
+  while (true) {
+    let deletedThisPass = 0;
+    for (const c of candidateAliases) {
+      const res = delReg.run(workspace, workspace, c.scope, c.alias) as { changes?: number };
+      deletedThisPass += Number(res?.changes ?? 0);
+    }
+    aliases += deletedThisPass;
+    if (deletedThisPass === 0) break;
+  }
+
+  return { aliases, watermarks };
 }
 
-function purgeGenerationLocal(db: TeamDatabase, workspace: string, scope: string | null, generationId: string) {
+function purgeGenerationRows(db: TeamDatabase, workspace: string, scope: string | null, generationId: string) {
   if (scope !== null) {
     db.prepare("DELETE FROM team_topics WHERE scope=? AND generation_id=?").run(scope, generationId);
   } else {
@@ -242,16 +385,6 @@ function purgeGenerationLocal(db: TeamDatabase, workspace: string, scope: string
   }
   db.prepare("DELETE FROM team_lifecycle_outcomes WHERE workspace=? AND generation_id=?").run(workspace, generationId);
   db.prepare("DELETE FROM team_topic_watermarks WHERE workspace=? AND generation_id=?").run(workspace, generationId);
-  db.prepare(
-    `DELETE FROM team_lifecycle_events
-    WHERE workspace=?
-      AND NOT EXISTS (
-        SELECT 1 FROM team_lifecycle_outcomes o
-        WHERE o.workspace = team_lifecycle_events.workspace
-          AND o.scope = team_lifecycle_events.scope
-          AND o.event_id = team_lifecycle_events.event_id
-      )`,
-  ).run(workspace);
 }
 
 function advanceSqliteSequence(db: TeamDatabase, table: string, target: number) {
@@ -404,6 +537,15 @@ export function exportScope(
       freshEvidenceAlias: r.fresh_evidence_alias && canSeeEvidence(r.fresh_evidence_alias) ? r.fresh_evidence_alias : null,
     }));
 
+    const currentRefByGen = new Map<string, string>();
+    for (const r of rows<{ generation_id: string; ref: string }>(
+      db,
+      "SELECT generation_id, ref FROM team_topics WHERE scope=? AND status='current'",
+      scope,
+    )) {
+      currentRefByGen.set(r.generation_id, r.ref);
+    }
+
     const topicWatermarks = rows<{
       generation_id: string;
       effective_evidence_alias: string | null;
@@ -416,15 +558,18 @@ export function exportScope(
       "SELECT generation_id, effective_evidence_alias, effective_evidence_revision, last_source_seq, last_verified_rev, updated_at FROM team_topic_watermarks WHERE workspace=? AND scope=? ORDER BY generation_id ASC",
       workspace,
       scope,
-    ).map((r) => ({
-      generationId: r.generation_id,
-      effectiveEvidenceAlias:
-        r.effective_evidence_alias && canSeeEvidence(r.effective_evidence_alias) ? r.effective_evidence_alias : null,
-      effectiveEvidenceRevision: r.effective_evidence_revision,
-      lastSourceSeq: r.last_source_seq,
-      lastVerifiedRev: r.last_verified_rev,
-      updatedAt: r.updated_at,
-    }));
+    ).map((r) => {
+      const governingAlias = r.effective_evidence_alias ?? currentRefByGen.get(r.generation_id) ?? null;
+      const visible = governingAlias !== null && canSeeEvidence(governingAlias);
+      return {
+        generationId: r.generation_id,
+        effectiveEvidenceAlias: visible ? r.effective_evidence_alias : null,
+        effectiveEvidenceRevision: visible ? r.effective_evidence_revision : null,
+        lastSourceSeq: r.last_source_seq,
+        lastVerifiedRev: visible ? r.last_verified_rev : null,
+        updatedAt: r.updated_at,
+      };
+    });
 
     return {
       version: 1,
@@ -454,13 +599,25 @@ export function purgeKnowledge(
   options: { now?: () => number } = {},
 ): PurgeResult {
   checkBackend(db);
-  shape(input, "workspace scope target confirmation dryRun fenceEpoch");
+  shape(input, "workspace scope requestId target confirmation dryRun fenceEpoch expectedGenerations");
   const workspace = label(input.workspace);
   const scope = label(input.scope);
   const principal = requireAdmin(identity, policy, scope);
+  const requestId = requestKey(input.requestId);
   const dryRun = input.dryRun === undefined ? false : input.dryRun;
   valid(typeof dryRun === "boolean");
   const fenceEpoch = input.fenceEpoch === undefined ? 0 : integer(input.fenceEpoch, 0);
+
+  let normalizedExpectedGenerations: string[] | null = null;
+  if (input.expectedGenerations !== undefined) {
+    valid(Array.isArray(input.expectedGenerations) && input.expectedGenerations.length <= 1000);
+    const seen = new Set<string>();
+    for (const g of input.expectedGenerations) {
+      valid(typeof g === "string" && g.length > 0 && g.length <= 120 && !seen.has(g));
+      seen.add(g);
+    }
+    normalizedExpectedGenerations = [...seen].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  }
 
   valid(input.target && typeof input.target === "object" && !Array.isArray(input.target));
   let target: PurgeTarget;
@@ -528,17 +685,57 @@ export function purgeKnowledge(
           ...genIds,
         )[0]!.n;
       }
-      return { dryRun: true, workspace, scope, target, generations: genIds, counts, outboxSeqs: [] };
+      return { dryRun: true, status: "preview", workspace, scope, target, generations: genIds, counts, outboxSeqs: [] };
     });
   }
 
-  const purgedAt = (options.now ?? Date.now)();
   const scopeHash = sha256Hex(`${workspace}:${scope}`);
   const actorHash = sha256Hex(`${workspace}:${principal.actor}`);
   const confirmationHash = sha256Hex(`${workspace}:${input.confirmation}`);
   const targetKind: "topic_generation" | "scope" = target.kind === "scope" ? "scope" : "topic_generation";
+  const payloadHash = sha256Hex(
+    JSON.stringify([
+      "memlet-purge-v1",
+      scope,
+      target,
+      input.confirmation,
+      normalizedExpectedGenerations,
+      fenceEpoch,
+    ]),
+  );
 
   return atomic(db, true, () => {
+    const existingReq = rows<{
+      payload_hash: string;
+      generations_json: string;
+      counts_json: string;
+      outbox_seqs_json: string;
+    }>(
+      db,
+      `SELECT payload_hash, generations_json, counts_json, outbox_seqs_json
+      FROM team_purge_requests
+      WHERE workspace_id=? AND scope_hash=? AND request_id=?`,
+      workspace,
+      scopeHash,
+      requestId,
+    )[0];
+    if (existingReq) {
+      if (existingReq.payload_hash !== payloadHash) {
+        throw new TeamError("conflict");
+      }
+      return {
+        dryRun: false,
+        status: "duplicate",
+        workspace,
+        scope,
+        target,
+        generations: JSON.parse(existingReq.generations_json) as string[],
+        counts: JSON.parse(existingReq.counts_json) as PurgeCounts,
+        outboxSeqs: JSON.parse(existingReq.outbox_seqs_json) as number[],
+      };
+    }
+
+    const purgedAt = (options.now ?? Date.now)();
     const gens =
       target.kind === "topic"
         ? rows<{ generation_id: string }>(
@@ -553,6 +750,14 @@ export function purgeKnowledge(
             scope,
           );
     const genIds = gens.map((g) => g.generation_id);
+    if (normalizedExpectedGenerations !== null) {
+      const sameLength = genIds.length === normalizedExpectedGenerations.length;
+      const exactMatch = sameLength && genIds.every((g, i) => g === normalizedExpectedGenerations![i]);
+      if (!exactMatch) {
+        throw new TeamError("conflict");
+      }
+    }
+
     const counts: PurgeCounts = {
       current: 0,
       superseded: 0,
@@ -588,8 +793,9 @@ export function purgeKnowledge(
         ...genIds,
       )[0]!.n;
 
+      const attributed = collectAttributedMetadata(db, workspace, scope, genIds);
       for (const genId of genIds) {
-        purgeGenerationLocal(db, workspace, scope, genId);
+        purgeGenerationRows(db, workspace, scope, genId);
         const res = db
           .prepare(
             `INSERT INTO team_purge_outbox
@@ -602,12 +808,29 @@ export function purgeKnowledge(
         outboxSeqs.push(Number(res.lastInsertRowid));
       }
 
-      const cleaned = cleanupUnreferencedEvidence(db, workspace);
+      cleanupAttributedEvents(db, workspace, attributed.events);
+      const cleaned = cleanupAttributedEvidence(db, workspace, attributed.aliases);
       counts.unreferencedAliases = cleaned.aliases;
       counts.unreferencedEvidenceWatermarks = cleaned.watermarks;
     }
 
-    return { dryRun: false, workspace, scope, target, generations: genIds, counts, outboxSeqs };
+    db.prepare(
+      `INSERT INTO team_purge_requests
+      (workspace_id, scope_hash, request_id, payload_hash, target_kind, generations_json, counts_json, outbox_seqs_json, purged_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      workspace,
+      scopeHash,
+      requestId,
+      payloadHash,
+      targetKind,
+      JSON.stringify(genIds),
+      JSON.stringify(counts),
+      JSON.stringify(outboxSeqs),
+      purgedAt,
+    );
+
+    return { dryRun: false, status: "processed", workspace, scope, target, generations: genIds, counts, outboxSeqs };
   });
 }
 
@@ -639,7 +862,24 @@ export function relayPurgeOutbox(
   const ws = label(workspace);
   const nowMs = (options.now ?? Date.now)();
 
-  return atomic(ledgerDb, true, () => {
+  const undelivered = rows<{
+    ledger_seq: number;
+    generation_id: string;
+    scope_hash: string;
+    target_kind: string;
+    purged_at: number;
+    actor_hash: string;
+    confirmation_hash: string;
+    fence_epoch: number;
+  }>(
+    db,
+    `SELECT ledger_seq, generation_id, scope_hash, target_kind, purged_at, actor_hash, confirmation_hash, fence_epoch
+    FROM team_purge_outbox WHERE workspace_id=? AND delivered_at IS NULL ORDER BY ledger_seq ASC`,
+    ws,
+  );
+
+  // Commit all ledger entries and frontier updates durably before acknowledging any row in db.
+  const committed = atomic(ledgerDb, true, () => {
     initFrontier(ledgerDb, ws);
     const frontier = rows<{
       committed_frontier_seq: number;
@@ -658,24 +898,8 @@ export function relayPurgeOutbox(
       frontier.active_restore_id === options.restoreId &&
       options.adoptedEpoch === frontier.restore_fence_epoch;
 
-    const undelivered = rows<{
-      ledger_seq: number;
-      generation_id: string;
-      scope_hash: string;
-      target_kind: string;
-      purged_at: number;
-      actor_hash: string;
-      confirmation_hash: string;
-      fence_epoch: number;
-    }>(
-      db,
-      `SELECT ledger_seq, generation_id, scope_hash, target_kind, purged_at, actor_hash, confirmation_hash, fence_epoch
-      FROM team_purge_outbox WHERE workspace_id=? AND delivered_at IS NULL ORDER BY ledger_seq ASC`,
-      ws,
-    );
-
     let currentFrontier = frontier.committed_frontier_seq;
-    let deliveredCount = 0;
+    const acked: { ledgerSeq: number; effectiveEpoch: number; updateEpoch: boolean }[] = [];
 
     for (const entry of undelivered) {
       if (entry.ledger_seq <= currentFrontier) {
@@ -695,8 +919,7 @@ export function relayPurgeOutbox(
         if (!existing || !sameLedgerPayload(existing, entry)) {
           throw new RecoveryError("ledger_conflict");
         }
-        db.prepare("UPDATE team_purge_outbox SET delivered_at=? WHERE ledger_seq=?").run(nowMs, entry.ledger_seq);
-        deliveredCount++;
+        acked.push({ ledgerSeq: entry.ledger_seq, effectiveEpoch: entry.fence_epoch, updateEpoch: false });
         continue;
       }
 
@@ -731,17 +954,27 @@ export function relayPurgeOutbox(
       ledgerDb
         .prepare("UPDATE team_deletion_frontier SET committed_frontier_seq=? WHERE workspace_id=?")
         .run(currentFrontier, ws);
-      db.prepare("UPDATE team_purge_outbox SET delivered_at=?, fence_epoch=? WHERE ledger_seq=?").run(
-        nowMs,
-        effectiveEpoch,
-        entry.ledger_seq,
-      );
-      deliveredCount++;
+      acked.push({ ledgerSeq: entry.ledger_seq, effectiveEpoch, updateEpoch: true });
     }
 
-    advanceSqliteSequence(db, "team_purge_outbox", currentFrontier);
-    return { committedFrontierSeq: currentFrontier, deliveredCount };
+    return { committedFrontierSeq: currentFrontier, acked };
   });
+
+  // Ledger transaction has committed durably; now acknowledge locally in db.
+  atomic(db, true, () => {
+    const ackOnly = db.prepare("UPDATE team_purge_outbox SET delivered_at=? WHERE ledger_seq=?");
+    const ackWithEpoch = db.prepare("UPDATE team_purge_outbox SET delivered_at=?, fence_epoch=? WHERE ledger_seq=?");
+    for (const item of committed.acked) {
+      if (item.updateEpoch) {
+        ackWithEpoch.run(nowMs, item.effectiveEpoch, item.ledgerSeq);
+      } else {
+        ackOnly.run(nowMs, item.ledgerSeq);
+      }
+    }
+    advanceSqliteSequence(db, "team_purge_outbox", committed.committedFrontierSeq);
+  });
+
+  return { committedFrontierSeq: committed.committedFrontierSeq, deliveredCount: committed.acked.length };
 }
 
 export function beginRestore(ledgerDb: TeamDatabase, workspace: string, restoreId: string): RestoreHandle {
@@ -882,10 +1115,13 @@ export function replayDeletionLedger(
   }
 
   atomic(stagingDb, true, () => {
+    const genIds = ordered.map((e) => e.generation_id);
+    const attributed = collectAttributedMetadata(stagingDb, handle.workspace, null, genIds);
     for (const entry of ordered) {
-      purgeGenerationLocal(stagingDb, handle.workspace, null, entry.generation_id);
+      purgeGenerationRows(stagingDb, handle.workspace, null, entry.generation_id);
     }
-    cleanupUnreferencedEvidence(stagingDb, handle.workspace);
+    cleanupAttributedEvents(stagingDb, handle.workspace, attributed.events);
+    cleanupAttributedEvidence(stagingDb, handle.workspace, attributed.aliases);
   });
 
   const reconciled = relayPurgeOutbox(stagingDb, ledgerDb, handle.workspace, {

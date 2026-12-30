@@ -153,6 +153,19 @@ CREATE TABLE IF NOT EXISTS team_purge_outbox (
   confirmation_hash TEXT NOT NULL,
   fence_epoch INTEGER NOT NULL,
   delivered_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS team_purge_requests (
+  workspace_id TEXT NOT NULL,
+  scope_hash TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  target_kind TEXT NOT NULL CHECK(target_kind IN ('topic_generation', 'scope')),
+  generations_json TEXT NOT NULL,
+  counts_json TEXT NOT NULL,
+  outbox_seqs_json TEXT NOT NULL,
+  purged_at INTEGER NOT NULL,
+  PRIMARY KEY (workspace_id, scope_hash, request_id)
 );`;
 const generationTriggers = `
 CREATE TRIGGER IF NOT EXISTS team_topics_require_gen_insert
