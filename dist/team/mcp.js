@@ -1,5 +1,5 @@
 import { kinds, TeamError } from "./contract.js";
-import { DURABLE_RULE, ONE_OFF_HINT, oneOff } from "./durable.js";
+import { DURABLE_RULE, EXPIRY_HINT, ONE_OFF_HINT, oneOff, parseExpires } from "./durable.js";
 import { TeamHttpError } from "./http.js";
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-03-26", "2024-11-05"]);
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
@@ -81,7 +81,7 @@ export const TEAM_MCP_TOOLS = [
                 kind: {
                     type: "string",
                     enum: [...kinds],
-                    description: "decision: a choice that constrains later work. fact: a lasting property of the system. procedure: steps that will be repeated. These three never expire. working: the state of unfinished work, sourced to its issue or pull request. episode: a past event; it gets no expiry here, so rarely right.",
+                    description: "decision: a choice that constrains later work. fact: a lasting property of the system. procedure: steps that will be repeated. These three never expire. working: the state of unfinished work, sourced to its issue or pull request. episode: a past event worth knowing for a while; needs expires.",
                 },
                 summary: { type: "string", maxLength: 560 },
                 source: {
@@ -95,6 +95,10 @@ export const TEAM_MCP_TOOLS = [
                 },
                 request: { type: "string" },
                 base: { type: "integer", minimum: 0 },
+                expires: {
+                    type: "string",
+                    description: "Episodes only, and required for them: the date it stops mattering, YYYY-MM-DD, in the future.",
+                },
             },
         },
         annotations: {
@@ -178,7 +182,9 @@ function validateGet(args) {
     return { scope: args.scope, topic: args.topic };
 }
 function validatePropose(args) {
-    if (!hasOnlyKeys(args, ["scope", "topic", "kind", "summary", "source", "request", "base"]))
+    if (!hasOnlyKeys(args, ["scope", "topic", "kind", "summary", "source", "request", "base", "expires"]))
+        return null;
+    if (args.expires !== undefined && !isString(args.expires))
         return null;
     if (!isString(args.scope) || !isString(args.topic) || !isString(args.kind) || !isString(args.summary))
         return null;
@@ -204,6 +210,7 @@ function validatePropose(args) {
 }
 export function createTeamMcpHandler(client, options = {}) {
     const version = options.serverVersion ?? "0.2.0";
+    const now = options.now ?? Date.now;
     async function handleToolCall(id, params) {
         if (!isPlainObject(params) || !isString(params.name) || !hasOnlyKeys(params, ["name", "arguments", "_meta"])) {
             return rpcError(id, -32602, "Invalid params");
@@ -281,6 +288,19 @@ export function createTeamMcpHandler(client, options = {}) {
                 const input = validatePropose(rawArgs);
                 if (!input)
                     return rpcError(id, -32602, "Invalid params");
+                // The service allows an episode without an expiry; an agent has to say when it ends.
+                if (input.kind === "episode" || rawArgs.expires !== undefined) {
+                    const expiresAt = isString(rawArgs.expires) ? parseExpires(rawArgs.expires, now()) : null;
+                    if (input.kind !== "episode" || expiresAt === null) {
+                        const refusal = { code: "invalid", hint: EXPIRY_HINT };
+                        return rpcOk(id, {
+                            isError: true,
+                            content: [{ type: "text", text: JSON.stringify(refusal) }],
+                            structuredContent: { error: refusal },
+                        });
+                    }
+                    input.expiresAt = expiresAt;
+                }
                 try {
                     const proposal = await client.propose(input);
                     return rpcOk(id, {

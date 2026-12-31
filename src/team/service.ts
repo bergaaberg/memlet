@@ -347,6 +347,8 @@ export function team(db: TeamDatabase, identity: Principal, policy: Policy, pins
             kind: row.kind,
             summary: row.summary,
             source: { scope: row.sourceScope, ref: row.ref },
+            // A restored episode keeps its expiry, or restoring would make it permanent.
+            ...(row.expires_at !== null ? { expiresAt: row.expires_at } : {}),
           },
           input.revision,
         );

@@ -1,5 +1,5 @@
 import { TeamError, type Draft, type Review, type TopicKind } from "./contract.ts";
-import { ONE_OFF_HINT, oneOff } from "./durable.ts";
+import { EXPIRY_HINT, ONE_OFF_HINT, oneOff, parseExpires } from "./durable.ts";
 import { teamHttpClient, TeamHttpError } from "./http.ts";
 
 export const CLI_EXIT_CODES = {
@@ -45,7 +45,7 @@ const HELP_TEXT = {
     "orient --scope <s1> [--scope <s2>...] [--budget <n>]",
     "search --scope <s1> [--scope <s2>...] --query <q> [--budget <n>] [--limit <n>]",
     "get --scope <s> --topic <t>",
-    "propose --scope <s> [--stdin | --topic <t> --kind <k> --summary <text> --source-ref <ref> --request <req> --base <n>]",
+    "propose --scope <s> [--stdin | --topic <t> --kind <k> --summary <text> --source-ref <ref> --request <req> --base <n> [--expires <YYYY-MM-DD>]]",
     "list-pending --scope <s> [--before <id>] [--limit <n>]",
     "pending --scope <s> --id <id>",
     "review --scope <s> [--stdin | --id <id> --base <n> --action <approve|reject> --reason <text>]",
@@ -65,7 +65,7 @@ const ALLOWED_FLAGS_BY_COMMAND: Record<string, ReadonlySet<string>> = {
   orient: new Set(["scope", "budget"]),
   search: new Set(["scope", "query", "budget", "limit"]),
   get: new Set(["scope", "topic"]),
-  propose: new Set(["scope", "stdin", "topic", "kind", "summary", "source-ref", "request", "base"]),
+  propose: new Set(["scope", "stdin", "topic", "kind", "summary", "source-ref", "request", "base", "expires"]),
   "list-pending": new Set(["scope", "before", "limit"]),
   pending: new Set(["scope", "id"]),
   review: new Set(["scope", "stdin", "id", "base", "action", "reason"]),
@@ -305,7 +305,7 @@ function mapError(error: unknown): { code: string; exitCode: number; message: st
 }
 
 function parseProposeStdin(scope: string, body: Record<string, unknown>): Draft {
-  if (!hasOnlyKeys(body, ["scope", "topic", "kind", "summary", "source", "sourceRef", "request", "base"])) {
+  if (!hasOnlyKeys(body, ["scope", "topic", "kind", "summary", "source", "sourceRef", "request", "base", "expiresAt"])) {
     throw new CliError("invalid", CLI_EXIT_CODES.invalid, "Unexpected field in proposal JSON.");
   }
   if (body.scope !== undefined && body.scope !== scope) {
@@ -316,6 +316,9 @@ function parseProposeStdin(scope: string, body: Record<string, unknown>): Draft 
   }
   if (typeof body.request !== "string" || typeof body.base !== "number" || !Number.isSafeInteger(body.base)) {
     throw new CliError("invalid", CLI_EXIT_CODES.invalid, "Proposal JSON requires request string and integer base.");
+  }
+  if (body.expiresAt !== undefined && !Number.isSafeInteger(body.expiresAt)) {
+    throw new CliError("invalid", CLI_EXIT_CODES.invalid, "Proposal JSON expiresAt must be epoch milliseconds.");
   }
   let sourceRef: string;
   if (body.source !== undefined && body.sourceRef !== undefined) {
@@ -345,7 +348,18 @@ function parseProposeStdin(scope: string, body: Record<string, unknown>): Draft 
     source: { scope, ref: sourceRef },
     request: body.request,
     base: body.base,
+    ...(body.expiresAt !== undefined ? { expiresAt: body.expiresAt as number } : {}),
   };
+}
+
+function expiryFlag(flags: Map<string, string[]>): { expiresAt?: number } {
+  const raw = optionalOne(flags, "expires");
+  if (raw === undefined) return {};
+  const expiresAt = parseExpires(raw, Date.now());
+  if (expiresAt === null || optionalOne(flags, "kind") !== "episode") {
+    throw new CliError("invalid", CLI_EXIT_CODES.invalid, EXPIRY_HINT);
+  }
+  return { expiresAt };
 }
 
 function parseReviewStdin(scope: string, body: Record<string, unknown>): Review {
@@ -438,6 +452,7 @@ export async function runTeamCli(io: TeamCliIO): Promise<number> {
               source: { scope, ref: requireOne(flags, "source-ref") },
               request: requireOne(flags, "request"),
               base: requireInt(flags, "base"),
+              ...expiryFlag(flags),
             };
         try {
           result = await client.propose(input);

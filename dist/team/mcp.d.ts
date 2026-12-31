@@ -105,7 +105,7 @@ export declare const TEAM_MCP_TOOLS: readonly [{
             readonly kind: {
                 readonly type: "string";
                 readonly enum: readonly ["fact", "procedure", "decision", "episode", "working"];
-                readonly description: "decision: a choice that constrains later work. fact: a lasting property of the system. procedure: steps that will be repeated. These three never expire. working: the state of unfinished work, sourced to its issue or pull request. episode: a past event; it gets no expiry here, so rarely right.";
+                readonly description: "decision: a choice that constrains later work. fact: a lasting property of the system. procedure: steps that will be repeated. These three never expire. working: the state of unfinished work, sourced to its issue or pull request. episode: a past event worth knowing for a while; needs expires.";
             };
             readonly summary: {
                 readonly type: "string";
@@ -131,6 +131,10 @@ export declare const TEAM_MCP_TOOLS: readonly [{
                 readonly type: "integer";
                 readonly minimum: 0;
             };
+            readonly expires: {
+                readonly type: "string";
+                readonly description: "Episodes only, and required for them: the date it stops mattering, YYYY-MM-DD, in the future.";
+            };
         };
     };
     readonly annotations: {
@@ -143,6 +147,7 @@ export declare const TEAM_MCP_TOOLS: readonly [{
 export type TeamMcpToolName = (typeof TEAM_MCP_TOOLS)[number]["name"];
 export type TeamMcpOptions = {
     serverVersion?: string;
+    now?: () => number;
 };
 type JsonRpcId = string | number | null;
 type JsonRpcResponse = {

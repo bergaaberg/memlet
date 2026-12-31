@@ -13,3 +13,9 @@ export declare function oneOff({ kind, topic, summary }: {
     topic: string;
     summary: string;
 }): boolean;
+export declare const EXPIRY_HINT = "An episode needs expires, a future date written YYYY-MM-DD; no other kind takes one. If it should be kept for good, it is a decision, fact or procedure.";
+/**
+ * A YYYY-MM-DD date as the start of that day in UTC, or null if it isn't a real, future one.
+ * A date rather than a duration, so a retry sends the same value.
+ */
+export declare function parseExpires(value: string, now: number): number | null;

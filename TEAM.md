@@ -23,7 +23,9 @@ Decisions, facts and procedures never expire, so shared memory holds architectur
 - **The service** refuses a `decision`, `fact` or `procedure` tied to one ticket or moment: a topic named after a pull request or issue, or a summary that cites one, names a commit, or says today, tomorrow, for now or this sprint. The code is `invalid`; MCP, CLI and workflow callers also get a hint. The ticket belongs in `source`. `working` and `episode` are exempt.
 - **Reviewers** decide everything else. The guard reads markers, not meaning, so "Name the new column transferred_at" gets through. Reject a proposal that is true but only matters to the change it came from, and ask for a revision of an existing topic over a near-copy.
 
-The rule applies to new proposals and to restores. Records already accepted, and retries of proposals already saved, are unchanged. An `episode` proposed over HTTP, CLI or MCP has no expiry, and `working` is withdrawn only where the host sends tracker events.
+The rule applies to new proposals and to restores. Records already accepted, and retries of proposals already saved, are unchanged.
+
+An `episode` is for a past event worth knowing for a while. `memlet_propose` requires `expires` (a future `YYYY-MM-DD`, meaning the start of that day in UTC); the CLI takes `--expires`, and HTTP, CLI JSON and `taskFinish` take `expiresAt` in epoch milliseconds, both optional. A restored episode keeps its expiry. Expired episodes leave reads only when the host runs `archiveExpiredEpisodes`, and `working` is withdrawn only where the host sends tracker events, so schedule the one and wire the other.
 
 ## Trust boundary
 

@@ -247,7 +247,7 @@ export async function taskFinish(client: WorkflowClient, input: TaskFinishInput)
     const p = input.proposal;
     if (
       !isPlainObject(p) ||
-      !hasOnlyKeys(p, ["scope", "topic", "kind", "summary", "source", "base", "request"])
+      !hasOnlyKeys(p, ["scope", "topic", "kind", "summary", "source", "base", "request", "expiresAt"])
     ) {
       throw new TeamError("invalid");
     }
@@ -256,6 +256,7 @@ export async function taskFinish(client: WorkflowClient, input: TaskFinishInput)
     if (typeof p.summary !== "string") throw new TeamError("invalid");
     if (!isSafeInt(p.base, 0)) throw new TeamError("invalid");
     if (p.request !== undefined && !isNonEmptyString(p.request)) throw new TeamError("invalid");
+    if (p.expiresAt !== undefined && !isSafeInt(p.expiresAt, 1)) throw new TeamError("invalid");
     if (
       !isPlainObject(p.source) ||
       !hasOnlyKeys(p.source, ["scope", "ref"]) ||

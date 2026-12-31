@@ -35,3 +35,18 @@ const ONE_OFF_TEXT: RegExp[] = [
 export function oneOff({ kind, topic, summary }: { kind: TopicKind; topic: string; summary: string }): boolean {
   return DURABLE.has(kind) && (TICKET_TOPIC.test(topic) || ONE_OFF_TEXT.some((re) => re.test(summary)));
 }
+
+export const EXPIRY_HINT =
+  "An episode needs expires, a future date written YYYY-MM-DD; no other kind takes one. If it should be kept for good, it is a decision, fact or procedure.";
+
+/**
+ * A YYYY-MM-DD date as the start of that day in UTC, or null if it isn't a real, future one.
+ * A date rather than a duration, so a retry sends the same value.
+ */
+export function parseExpires(value: string, now: number): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const at = Date.parse(`${value}T00:00:00.000Z`);
+  // Some engines roll 2027-02-30 over to March.
+  if (!Number.isFinite(at) || new Date(at).toISOString().slice(0, 10) !== value) return null;
+  return at > now ? at : null;
+}

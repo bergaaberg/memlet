@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Team `propose` and `restore` refuse a decision, fact or procedure tied to one ticket or moment (`invalid`, with a hint over MCP, CLI and workflow). `memlet_propose` now tells agents what belongs in shared memory. No schema change; accepted records and saved proposals are untouched. See "What belongs in shared memory" in TEAM.md.
+- Episodes can carry an expiry over HTTP and `taskFinish` (`expiresAt`), the CLI (`--expires`) and MCP (`expires`, where it is required). Upgrade the server before clients that send one: an older server answers `invalid`. `restore` keeps an episode's expiry instead of dropping it. Expired episodes leave reads when the host runs `archiveExpiredEpisodes`.
 - Team preview upgrades require rerunning `migrateTeam(db)` with old clients stopped. Existing rows gain `availability` (default active) and `restoredFrom` (default null). Search triggers now exclude unavailable rows. Embedded databases require no changes.
 - Reviewers can page through `listPending`. A full queue returns `full` at 100 pending items per actor per scope. UUID request keys are accepted.
 

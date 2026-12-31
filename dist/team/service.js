@@ -224,6 +224,8 @@ export function team(db, identity, policy, pins = []) {
                 kind: row.kind,
                 summary: row.summary,
                 source: { scope: row.sourceScope, ref: row.ref },
+                // A restored episode keeps its expiry, or restoring would make it permanent.
+                ...(row.expires_at !== null ? { expiresAt: row.expires_at } : {}),
             }, input.revision);
         }),
         orient: (input) => retrieve(db, input, pins, (scope) => allowed(scope, "read"), false),
