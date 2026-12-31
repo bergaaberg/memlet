@@ -1,4 +1,5 @@
 import { kinds, TeamError, type Draft, type TopicKind } from "./contract.ts";
+import { DURABLE_RULE, EXPIRY_HINT, ONE_OFF_HINT, oneOff, parseExpires } from "./durable.ts";
 import { TeamHttpError, type AsyncTeam } from "./http.ts";
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-03-26", "2024-11-05"]);
@@ -72,15 +73,23 @@ export const TEAM_MCP_TOOLS = [
   {
     name: "memlet_propose",
     description:
-      "Submit a sourced proposal for human review. Does not activate or approve knowledge; pending proposals stay out of current reads.",
+      `Submit a sourced proposal for human review. Does not activate or approve knowledge; pending proposals stay out of current reads. ${DURABLE_RULE}`,
     inputSchema: {
       type: "object",
       additionalProperties: false,
       required: ["scope", "topic", "kind", "summary", "source", "request", "base"],
       properties: {
         scope: { type: "string" },
-        topic: { type: "string" },
-        kind: { type: "string", enum: [...kinds] },
+        topic: {
+          type: "string",
+          description: "The part of the system it is about, such as billing/ledger. Never a ticket, pull request or task.",
+        },
+        kind: {
+          type: "string",
+          enum: [...kinds],
+          description:
+            "decision: a choice that constrains later work. fact: a lasting property of the system. procedure: steps that will be repeated. These three never expire. working: the state of unfinished work, sourced to its issue or pull request. episode: a past event worth knowing for a while; needs expires.",
+        },
         summary: { type: "string", maxLength: 560 },
         source: {
           type: "object",
@@ -93,6 +102,10 @@ export const TEAM_MCP_TOOLS = [
         },
         request: { type: "string" },
         base: { type: "integer", minimum: 0 },
+        expires: {
+          type: "string",
+          description: "Episodes only, and required for them: the date it stops mattering, YYYY-MM-DD, in the future.",
+        },
       },
     },
     annotations: {
@@ -108,6 +121,7 @@ export type TeamMcpToolName = (typeof TEAM_MCP_TOOLS)[number]["name"];
 
 export type TeamMcpOptions = {
   serverVersion?: string;
+  now?: () => number;
 };
 
 type JsonRpcId = string | number | null;
@@ -185,7 +199,8 @@ function validateGet(args: Record<string, unknown>) {
 }
 
 function validatePropose(args: Record<string, unknown>): Draft | null {
-  if (!hasOnlyKeys(args, ["scope", "topic", "kind", "summary", "source", "request", "base"])) return null;
+  if (!hasOnlyKeys(args, ["scope", "topic", "kind", "summary", "source", "request", "base", "expires"])) return null;
+  if (args.expires !== undefined && !isString(args.expires)) return null;
   if (!isString(args.scope) || !isString(args.topic) || !isString(args.kind) || !isString(args.summary)) return null;
   if (!(kinds as readonly string[]).includes(args.kind)) return null;
   if (args.summary.length > 560) return null;
@@ -205,6 +220,7 @@ function validatePropose(args: Record<string, unknown>): Draft | null {
 
 export function createTeamMcpHandler(client: AsyncTeam, options: TeamMcpOptions = {}) {
   const version = options.serverVersion ?? "0.2.0";
+  const now = options.now ?? Date.now;
 
   async function handleToolCall(id: JsonRpcId, params: unknown): Promise<JsonRpcResponse> {
     if (!isPlainObject(params) || !isString(params.name) || !hasOnlyKeys(params, ["name", "arguments", "_meta"])) {
@@ -277,6 +293,19 @@ export function createTeamMcpHandler(client: AsyncTeam, options: TeamMcpOptions 
       case "memlet_propose": {
         const input = validatePropose(rawArgs);
         if (!input) return rpcError(id, -32602, "Invalid params");
+        // The service allows an episode without an expiry; an agent has to say when it ends.
+        if (input.kind === "episode" || rawArgs.expires !== undefined) {
+          const expiresAt = isString(rawArgs.expires) ? parseExpires(rawArgs.expires, now()) : null;
+          if (input.kind !== "episode" || expiresAt === null) {
+            const refusal = { code: "invalid", hint: EXPIRY_HINT };
+            return rpcOk(id, {
+              isError: true,
+              content: [{ type: "text", text: JSON.stringify(refusal) }],
+              structuredContent: { error: refusal },
+            });
+          }
+          input.expiresAt = expiresAt;
+        }
         try {
           const proposal = await client.propose(input);
           return rpcOk(id, {
@@ -285,10 +314,11 @@ export function createTeamMcpHandler(client: AsyncTeam, options: TeamMcpOptions 
           });
         } catch (error) {
           const code = errorCode(error);
+          const refusal = { code, ...(code === "invalid" && oneOff(input) ? { hint: ONE_OFF_HINT } : {}) };
           return rpcOk(id, {
             isError: true,
-            content: [{ type: "text", text: JSON.stringify({ code }) }],
-            structuredContent: { error: { code } },
+            content: [{ type: "text", text: JSON.stringify(refusal) }],
+            structuredContent: { error: refusal },
           });
         }
       }

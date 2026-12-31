@@ -1,4 +1,5 @@
 import { TeamError } from "./contract.js";
+import { EXPIRY_HINT, ONE_OFF_HINT, oneOff, parseExpires } from "./durable.js";
 import { teamHttpClient, TeamHttpError } from "./http.js";
 export const CLI_EXIT_CODES = {
     ok: 0,
@@ -25,7 +26,7 @@ const HELP_TEXT = {
         "orient --scope <s1> [--scope <s2>...] [--budget <n>]",
         "search --scope <s1> [--scope <s2>...] --query <q> [--budget <n>] [--limit <n>]",
         "get --scope <s> --topic <t>",
-        "propose --scope <s> [--stdin | --topic <t> --kind <k> --summary <text> --source-ref <ref> --request <req> --base <n>]",
+        "propose --scope <s> [--stdin | --topic <t> --kind <k> --summary <text> --source-ref <ref> --request <req> --base <n> [--expires <YYYY-MM-DD>]]",
         "list-pending --scope <s> [--before <id>] [--limit <n>]",
         "pending --scope <s> --id <id>",
         "review --scope <s> [--stdin | --id <id> --base <n> --action <approve|reject> --reason <text>]",
@@ -43,7 +44,7 @@ const ALLOWED_FLAGS_BY_COMMAND = {
     orient: new Set(["scope", "budget"]),
     search: new Set(["scope", "query", "budget", "limit"]),
     get: new Set(["scope", "topic"]),
-    propose: new Set(["scope", "stdin", "topic", "kind", "summary", "source-ref", "request", "base"]),
+    propose: new Set(["scope", "stdin", "topic", "kind", "summary", "source-ref", "request", "base", "expires"]),
     "list-pending": new Set(["scope", "before", "limit"]),
     pending: new Set(["scope", "id"]),
     review: new Set(["scope", "stdin", "id", "base", "action", "reason"]),
@@ -250,7 +251,7 @@ function mapError(error) {
     return { code: "error", exitCode: CLI_EXIT_CODES.error, message: "Request failed." };
 }
 function parseProposeStdin(scope, body) {
-    if (!hasOnlyKeys(body, ["scope", "topic", "kind", "summary", "source", "sourceRef", "request", "base"])) {
+    if (!hasOnlyKeys(body, ["scope", "topic", "kind", "summary", "source", "sourceRef", "request", "base", "expiresAt"])) {
         throw new CliError("invalid", CLI_EXIT_CODES.invalid, "Unexpected field in proposal JSON.");
     }
     if (body.scope !== undefined && body.scope !== scope) {
@@ -261,6 +262,9 @@ function parseProposeStdin(scope, body) {
     }
     if (typeof body.request !== "string" || typeof body.base !== "number" || !Number.isSafeInteger(body.base)) {
         throw new CliError("invalid", CLI_EXIT_CODES.invalid, "Proposal JSON requires request string and integer base.");
+    }
+    if (body.expiresAt !== undefined && !Number.isSafeInteger(body.expiresAt)) {
+        throw new CliError("invalid", CLI_EXIT_CODES.invalid, "Proposal JSON expiresAt must be epoch milliseconds.");
     }
     let sourceRef;
     if (body.source !== undefined && body.sourceRef !== undefined) {
@@ -292,7 +296,18 @@ function parseProposeStdin(scope, body) {
         source: { scope, ref: sourceRef },
         request: body.request,
         base: body.base,
+        ...(body.expiresAt !== undefined ? { expiresAt: body.expiresAt } : {}),
     };
+}
+function expiryFlag(flags) {
+    const raw = optionalOne(flags, "expires");
+    if (raw === undefined)
+        return {};
+    const expiresAt = parseExpires(raw, Date.now());
+    if (expiresAt === null || optionalOne(flags, "kind") !== "episode") {
+        throw new CliError("invalid", CLI_EXIT_CODES.invalid, EXPIRY_HINT);
+    }
+    return { expiresAt };
 }
 function parseReviewStdin(scope, body) {
     if (!hasOnlyKeys(body, ["scope", "id", "base", "action", "reason"])) {
@@ -378,8 +393,17 @@ export async function runTeamCli(io) {
                         source: { scope, ref: requireOne(flags, "source-ref") },
                         request: requireOne(flags, "request"),
                         base: requireInt(flags, "base"),
+                        ...expiryFlag(flags),
                     };
-                result = await client.propose(input);
+                try {
+                    result = await client.propose(input);
+                }
+                catch (error) {
+                    if (error instanceof TeamError && error.code === "invalid" && oneOff(input)) {
+                        throw new CliError("invalid", CLI_EXIT_CODES.invalid, ONE_OFF_HINT);
+                    }
+                    throw error;
+                }
                 break;
             }
             case "list-pending":

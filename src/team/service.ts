@@ -12,6 +12,7 @@ import {
 import { atomic, checkBackend, rows, type TeamDatabase } from "./storage.ts";
 import { integer, label, prose, requestKey, shape, valid } from "./validation.ts";
 import { retrieve } from "./search.ts";
+import { oneOff } from "./durable.ts";
 
 type Row = Omit<RecordView, "source" | "expiresAt"> & {
   sourceScope: string;
@@ -117,6 +118,8 @@ export function team(db: TeamDatabase, identity: Principal, policy: Policy, pins
       );
       return view(prior);
     }
+    // After the retry check, so a proposal saved before this rule still answers its retries.
+    valid(!oneOff({ kind, topic, summary }));
     const cur = current(input);
     match((cur?.revision ?? 0) === base);
     const [queue] = rows<{ n: number }>(
@@ -344,6 +347,8 @@ export function team(db: TeamDatabase, identity: Principal, policy: Policy, pins
             kind: row.kind,
             summary: row.summary,
             source: { scope: row.sourceScope, ref: row.ref },
+            // A restored episode keeps its expiry, or restoring would make it permanent.
+            ...(row.expires_at !== null ? { expiresAt: row.expires_at } : {}),
           },
           input.revision,
         );

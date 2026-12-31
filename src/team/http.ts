@@ -156,7 +156,7 @@ function isValidPayload(operation: TeamOperation, body: unknown): boolean {
   switch (operation) {
     case "propose":
       return (
-        hasOnlyKeys(body, ["scope", "topic", "request", "base", "kind", "summary", "source"]) &&
+        hasOnlyKeys(body, ["scope", "topic", "request", "base", "kind", "summary", "source", "expiresAt"]) &&
         isString(body.scope) &&
         isString(body.topic) &&
         isString(body.request) &&
@@ -166,7 +166,8 @@ function isValidPayload(operation: TeamOperation, body: unknown): boolean {
         isPlainObject(body.source) &&
         hasOnlyKeys(body.source, ["scope", "ref"]) &&
         isString(body.source.scope) &&
-        isString(body.source.ref)
+        isString(body.source.ref) &&
+        isOptionalSafeInt(body.expiresAt)
       );
     case "listPending":
       return (

@@ -108,7 +108,7 @@ function isValidPayload(operation, body) {
         return false;
     switch (operation) {
         case "propose":
-            return (hasOnlyKeys(body, ["scope", "topic", "request", "base", "kind", "summary", "source"]) &&
+            return (hasOnlyKeys(body, ["scope", "topic", "request", "base", "kind", "summary", "source", "expiresAt"]) &&
                 isString(body.scope) &&
                 isString(body.topic) &&
                 isString(body.request) &&
@@ -118,7 +118,8 @@ function isValidPayload(operation, body) {
                 isPlainObject(body.source) &&
                 hasOnlyKeys(body.source, ["scope", "ref"]) &&
                 isString(body.source.scope) &&
-                isString(body.source.ref));
+                isString(body.source.ref) &&
+                isOptionalSafeInt(body.expiresAt));
         case "listPending":
             return (hasOnlyKeys(body, ["scope", "before", "limit"]) &&
                 isString(body.scope) &&

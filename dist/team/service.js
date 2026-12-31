@@ -2,6 +2,7 @@ import { kinds, TeamError, } from "./contract.js";
 import { atomic, checkBackend, rows } from "./storage.js";
 import { integer, label, prose, requestKey, shape, valid } from "./validation.js";
 import { retrieve } from "./search.js";
+import { oneOff } from "./durable.js";
 function recordId(id) {
     valid(typeof id === "string" && id.length > 0 && id.length <= 120);
     return id;
@@ -84,6 +85,8 @@ export function team(db, identity, policy, pins = []) {
                 prior.expires_at === expiresAt);
             return view(prior);
         }
+        // After the retry check, so a proposal saved before this rule still answers its retries.
+        valid(!oneOff({ kind, topic, summary }));
         const cur = current(input);
         match((cur?.revision ?? 0) === base);
         const [queue] = rows(db, "SELECT count(*) AS n FROM team_topics WHERE scope=? AND author=? AND status='pending'", scope, actor);
@@ -221,6 +224,8 @@ export function team(db, identity, policy, pins = []) {
                 kind: row.kind,
                 summary: row.summary,
                 source: { scope: row.sourceScope, ref: row.ref },
+                // A restored episode keeps its expiry, or restoring would make it permanent.
+                ...(row.expires_at !== null ? { expiresAt: row.expires_at } : {}),
             }, input.revision);
         }),
         orient: (input) => retrieve(db, input, pins, (scope) => allowed(scope, "read"), false),

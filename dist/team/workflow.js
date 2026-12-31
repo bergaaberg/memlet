@@ -1,4 +1,5 @@
 import { kinds, TeamError } from "./contract.js";
+import { ONE_OFF_HINT, oneOff } from "./durable.js";
 import { TeamHttpError } from "./http.js";
 const RETRY_GUIDANCE = "Retry taskFinish with the same authenticated client identity and the same request key. Do not switch clients on retry and do not auto-approve.";
 const TOPIC_KINDS = new Set(kinds);
@@ -152,7 +153,7 @@ export async function taskFinish(client, input) {
             throw new TeamError("invalid");
         const p = input.proposal;
         if (!isPlainObject(p) ||
-            !hasOnlyKeys(p, ["scope", "topic", "kind", "summary", "source", "base", "request"])) {
+            !hasOnlyKeys(p, ["scope", "topic", "kind", "summary", "source", "base", "request", "expiresAt"])) {
             throw new TeamError("invalid");
         }
         if (!isNonEmptyString(p.scope) || !isNonEmptyString(p.topic))
@@ -164,6 +165,8 @@ export async function taskFinish(client, input) {
         if (!isSafeInt(p.base, 0))
             throw new TeamError("invalid");
         if (p.request !== undefined && !isNonEmptyString(p.request))
+            throw new TeamError("invalid");
+        if (p.expiresAt !== undefined && !isSafeInt(p.expiresAt, 1))
             throw new TeamError("invalid");
         if (!isPlainObject(p.source) ||
             !hasOnlyKeys(p.source, ["scope", "ref"]) ||
@@ -186,6 +189,9 @@ export async function taskFinish(client, input) {
         catch (error) {
             if (isAbortError(error))
                 throw error;
+            if (error instanceof TeamError && error.code === "invalid" && oneOff(proposalInput)) {
+                throw new WorkflowRetryError(input.taskId, request, error.code, false, ONE_OFF_HINT);
+            }
             throw classifyFailure(input.taskId, request, error);
         }
     }
