@@ -1,4 +1,5 @@
 import { TeamError, type Draft, type Review, type TopicKind } from "./contract.ts";
+import { ONE_OFF_HINT, oneOff } from "./durable.ts";
 import { teamHttpClient, TeamHttpError } from "./http.ts";
 
 export const CLI_EXIT_CODES = {
@@ -438,7 +439,14 @@ export async function runTeamCli(io: TeamCliIO): Promise<number> {
               request: requireOne(flags, "request"),
               base: requireInt(flags, "base"),
             };
-        result = await client.propose(input);
+        try {
+          result = await client.propose(input);
+        } catch (error) {
+          if (error instanceof TeamError && error.code === "invalid" && oneOff(input)) {
+            throw new CliError("invalid", CLI_EXIT_CODES.invalid, ONE_OFF_HINT);
+          }
+          throw error;
+        }
         break;
       }
       case "list-pending":

@@ -1,4 +1,5 @@
 import { kinds, TeamError, type Draft, type TopicKind } from "./contract.ts";
+import { DURABLE_RULE, ONE_OFF_HINT, oneOff } from "./durable.ts";
 import { TeamHttpError, type AsyncTeam } from "./http.ts";
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-03-26", "2024-11-05"]);
@@ -72,15 +73,23 @@ export const TEAM_MCP_TOOLS = [
   {
     name: "memlet_propose",
     description:
-      "Submit a sourced proposal for human review. Does not activate or approve knowledge; pending proposals stay out of current reads.",
+      `Submit a sourced proposal for human review. Does not activate or approve knowledge; pending proposals stay out of current reads. ${DURABLE_RULE}`,
     inputSchema: {
       type: "object",
       additionalProperties: false,
       required: ["scope", "topic", "kind", "summary", "source", "request", "base"],
       properties: {
         scope: { type: "string" },
-        topic: { type: "string" },
-        kind: { type: "string", enum: [...kinds] },
+        topic: {
+          type: "string",
+          description: "The part of the system it is about, such as billing/ledger. Never a ticket, pull request or task.",
+        },
+        kind: {
+          type: "string",
+          enum: [...kinds],
+          description:
+            "decision: a choice that constrains later work. fact: a lasting property of the system. procedure: steps that will be repeated. These three never expire. working: the state of unfinished work, sourced to its issue or pull request. episode: a past event; it gets no expiry here, so rarely right.",
+        },
         summary: { type: "string", maxLength: 560 },
         source: {
           type: "object",
@@ -285,10 +294,11 @@ export function createTeamMcpHandler(client: AsyncTeam, options: TeamMcpOptions 
           });
         } catch (error) {
           const code = errorCode(error);
+          const refusal = { code, ...(code === "invalid" && oneOff(input) ? { hint: ONE_OFF_HINT } : {}) };
           return rpcOk(id, {
             isError: true,
-            content: [{ type: "text", text: JSON.stringify({ code }) }],
-            structuredContent: { error: { code } },
+            content: [{ type: "text", text: JSON.stringify(refusal) }],
+            structuredContent: { error: refusal },
           });
         }
       }

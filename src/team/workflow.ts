@@ -1,4 +1,5 @@
 import { kinds, TeamError, type Draft, type Packet, type RecordView } from "./contract.ts";
+import { ONE_OFF_HINT, oneOff } from "./durable.ts";
 import { TeamHttpError, type AsyncTeam } from "./http.ts";
 
 // Orchestrators only receive read + propose rights and can never silently approve knowledge.
@@ -277,6 +278,9 @@ export async function taskFinish(client: WorkflowClient, input: TaskFinishInput)
       return { outcome: "proposed", taskId: input.taskId, request, proposal, requests: 1 };
     } catch (error) {
       if (isAbortError(error)) throw error;
+      if (error instanceof TeamError && error.code === "invalid" && oneOff(proposalInput)) {
+        throw new WorkflowRetryError(input.taskId, request, error.code, false, ONE_OFF_HINT);
+      }
       throw classifyFailure(input.taskId, request, error);
     }
   }

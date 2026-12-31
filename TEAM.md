@@ -15,6 +15,16 @@ Run `pnpm install --frozen-lockfile`, then `pnpm build` and `node eval/team/exam
 
 Call `migrateTeam(db)` before serving. It creates only team tables, indexes and triggers. When upgrading the first preview, stop old readers and run this migration before serving again. It adds availability and restore lineage and updates the search triggers atomically. Older binaries ignore availability, so do not reconnect them once records have been withheld. Back up before migrating. Repeating migration is safe. To roll back application use, disable the Team entry point and leave the added tables intact. Operator-only `rebuildTeamIndex(db)` reconstructs search from current rows. Use a dedicated synchronous connection outside other transactions. Set a bounded busy timeout for multiple writers. Lock timeouts and driver failures are infrastructure errors. Retry writes with the same request or review after transient failure.
 
+## What belongs in shared memory
+
+Decisions, facts and procedures never expire, so shared memory holds architecture: how parts fit together, boundaries and ownership, invariants, conventions, and technology choices with their reason. The test is whether someone on an unrelated task would get something wrong without it. A single fix, name, value or style choice stays in its pull request. Most tasks finish with `no_change`.
+
+- **Agents** get this rule in the `memlet_propose` description (`DURABLE_RULE` in [durable.ts](src/team/durable.ts)). Give it to agents that use the CLI or HTTP too.
+- **The service** refuses a `decision`, `fact` or `procedure` tied to one ticket or moment: a topic named after a pull request or issue, or a summary that cites one, names a commit, or says today, tomorrow, for now or this sprint. The code is `invalid`; MCP, CLI and workflow callers also get a hint. The ticket belongs in `source`. `working` and `episode` are exempt.
+- **Reviewers** decide everything else. The guard reads markers, not meaning, so "Name the new column transferred_at" gets through. Reject a proposal that is true but only matters to the change it came from, and ask for a revision of an existing topic over a near-copy.
+
+The rule applies to new proposals and to restores. Records already accepted, and retries of proposals already saved, are unchanged. An `episode` proposed over HTTP, CLI or MCP has no expiry, and `working` is withdrawn only where the host sends tracker events.
+
 ## Trust boundary
 
 Bind `team(db, {actor, client}, policy, pins)` inside the trusted host. Actor identifies the authenticated person or service. Client identifies the authenticated application. Neither comes from agent tool arguments. The database handle, policy, pins and maintenance functions must stay server-side. Decode plain JSON objects and bound request size before invoking the typed API. Never send SQL errors or raw request bodies to clients or logs.

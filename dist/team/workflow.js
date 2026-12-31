@@ -1,4 +1,5 @@
 import { kinds, TeamError } from "./contract.js";
+import { ONE_OFF_HINT, oneOff } from "./durable.js";
 import { TeamHttpError } from "./http.js";
 const RETRY_GUIDANCE = "Retry taskFinish with the same authenticated client identity and the same request key. Do not switch clients on retry and do not auto-approve.";
 const TOPIC_KINDS = new Set(kinds);
@@ -186,6 +187,9 @@ export async function taskFinish(client, input) {
         catch (error) {
             if (isAbortError(error))
                 throw error;
+            if (error instanceof TeamError && error.code === "invalid" && oneOff(proposalInput)) {
+                throw new WorkflowRetryError(input.taskId, request, error.code, false, ONE_OFF_HINT);
+            }
             throw classifyFailure(input.taskId, request, error);
         }
     }
