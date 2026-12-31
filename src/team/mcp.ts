@@ -219,7 +219,7 @@ function validatePropose(args: Record<string, unknown>): Draft | null {
 }
 
 export function createTeamMcpHandler(client: AsyncTeam, options: TeamMcpOptions = {}) {
-  const version = options.serverVersion ?? "0.2.0";
+  const version = options.serverVersion ?? "0.3.0";
   const now = options.now ?? Date.now;
 
   async function handleToolCall(id: JsonRpcId, params: unknown): Promise<JsonRpcResponse> {
