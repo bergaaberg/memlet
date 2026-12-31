@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+Adds Memlet Team, optional. Apps that only use the embedded `memlet` can move their pin with no migration from 0.2.0.
 
 - Team runs in a Cloudflare Durable Object with SQLite storage: `fromDurableObjectStorage(ctx.storage)` from `memlet/team`. No schema change, and Node hosts need no change. It has no independent deletion ledger. See "In a Durable Object" in TEAM.md.
 - Team `propose` and `restore` refuse a decision, fact or procedure tied to one ticket or moment (`invalid`, with a hint over MCP, CLI and workflow). `memlet_propose` now tells agents what belongs in shared memory. No schema change; accepted records and saved proposals are untouched. See "What belongs in shared memory" in TEAM.md.
