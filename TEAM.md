@@ -10,10 +10,37 @@ Run `pnpm install --frozen-lockfile`, then `pnpm build` and `node eval/team/exam
 | --- | --- | --- |
 | Node 24+ DatabaseSync with FTS5 | Reference implementation | Dedicated connection per host worker, BEGIN IMMEDIATE for writes, read snapshot for packets, FTS triggers in the same transaction |
 | D1 | Embedded only | Async statement API needs a separately tested atomic batch or serialized authority. No fallback to independent writes. |
-| Durable Object SQL | Embedded only | Needs a transactionSync adapter and verified search capabilities. |
+| Durable Object SQL | Supported through `fromDurableObjectStorage(ctx.storage)` | One object per workspace, `transactionSync` for writes and read snapshots, same schema and FTS triggers. No independent deletion ledger yet, see below. |
 | SQLite without FTS5 | Unsupported for Team | Explicit unsupported error before schema creation. No silent scan. |
 
 Call `migrateTeam(db)` before serving. It creates only team tables, indexes and triggers. When upgrading the first preview, stop old readers and run this migration before serving again. It adds availability and restore lineage and updates the search triggers atomically. Older binaries ignore availability, so do not reconnect them once records have been withheld. Back up before migrating. Repeating migration is safe. To roll back application use, disable the Team entry point and leave the added tables intact. Operator-only `rebuildTeamIndex(db)` reconstructs search from current rows. Use a dedicated synchronous connection outside other transactions. Set a bounded busy timeout for multiple writers. Lock timeouts and driver failures are infrastructure errors. Retry writes with the same request or review after transient failure.
+
+### In a Durable Object
+
+```ts
+import { DurableObject } from "cloudflare:workers";
+import { fromDurableObjectStorage, migrateTeam, team } from "memlet/team";
+import { teamHttpHandler } from "memlet/team/http";
+
+export class TeamMemory extends DurableObject<Env> {
+  db = fromDurableObjectStorage(this.ctx.storage);
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    migrateTeam(this.db);
+  }
+  fetch(request: Request) {
+    // authenticate: your code. It resolves the credential to { principal, policy, pins }, or null.
+    return teamHttpHandler(async (req) => {
+      const who = await authenticate(req, this.env);
+      return who && team(this.db, who.principal, who.policy, who.pins);
+    })(request);
+  }
+}
+```
+
+The class needs SQLite storage (`new_sqlite_classes` in the Wrangler migration). Pass `ctx.storage`, not `ctx.storage.sql`: the embedded `fromDurableObject` has no transactions and Team refuses it. Every client reaches a workspace through its one object, so approvals are serialized there. Lifecycle, `exportScope` and `purgeKnowledge` work inside the object. `relayPurgeOutbox` and `replayDeletionLedger` need both databases in the same synchronous call, and two objects can't give that. So restoring an object to an earlier point in time brings purged records back: purge them again before serving.
+
+`node --test test/team-durable-object.test.ts` runs this in workerd, Cloudflare's runtime, on your machine.
 
 ## What belongs in shared memory
 

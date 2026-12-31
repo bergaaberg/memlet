@@ -8,11 +8,19 @@ export interface TeamDatabase {
     all(...values: SqlValue[]): unknown[];
     run(...values: SqlValue[]): unknown;
   };
+  /**
+   * For a backend that refuses BEGIN: run fn in one transaction and roll back when it throws. Not called
+   * `transaction`, which better-sqlite3 has with another meaning.
+   */
+  atomically?<T>(fn: () => T): T;
+  /** For a backend that always has FTS5 but hides pragma_module_list, so it can't be asked. */
+  fts5?: true;
 }
 export function rows<T>(db: TeamDatabase, query: string, ...values: SqlValue[]) {
   return db.prepare(query).all(...values) as T[];
 }
 export function atomic<T>(db: TeamDatabase, write: boolean, fn: () => T): T {
+  if (db.atomically) return db.atomically(fn);
   db.exec(write ? "BEGIN IMMEDIATE" : "BEGIN");
   try {
     const result = fn();
@@ -26,6 +34,29 @@ export function atomic<T>(db: TeamDatabase, write: boolean, fn: () => T): T {
     }
     throw error;
   }
+}
+
+type DurableObjectStorageLike = {
+  sql: { exec(query: string, ...values: SqlValue[]): { toArray(): unknown[] } };
+  transactionSync<T>(fn: () => T): T;
+};
+
+/** `ctx.storage` of a Durable Object with SQLite storage. One object is one workspace's authority. */
+export function fromDurableObjectStorage(storage: DurableObjectStorageLike): TeamDatabase {
+  const all = (query: string, values: SqlValue[] = []) => storage.sql.exec(query, ...values).toArray();
+  return {
+    exec: (query) => void all(query),
+    prepare: (query) => ({
+      all: (...values) => all(query, values),
+      run(...values) {
+        all(query, values);
+        // The cursor's rowsWritten counts index and trigger writes too. Purge needs what node:sqlite's run answers.
+        return all("SELECT changes() AS changes, last_insert_rowid() AS lastInsertRowid")[0];
+      },
+    }),
+    atomically: (fn) => storage.transactionSync(fn),
+    fts5: true,
+  };
 }
 
 const schema = `
@@ -66,7 +97,7 @@ export function checkBackend(db: TeamDatabase) {
     typeof db?.prepare !== "function" ||
     typeof db.exec !== "function" ||
     typeof db.prepare("SELECT 1").run !== "function" ||
-    !rows(db, "SELECT 1 FROM pragma_module_list WHERE name='fts5'").length
+    !(db.fts5 || rows(db, "SELECT 1 FROM pragma_module_list WHERE name='fts5'").length)
   )
     throw new TeamError("unsupported");
 }

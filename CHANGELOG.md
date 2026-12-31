@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Team runs in a Cloudflare Durable Object with SQLite storage: `fromDurableObjectStorage(ctx.storage)` from `memlet/team`. No schema change, and Node hosts need no change. It has no independent deletion ledger. See "In a Durable Object" in TEAM.md.
+
 ## 0.3.0
 
 Adds Memlet Team, optional. Apps that only use the embedded `memlet` can move their pin with no migration from 0.2.0.
