@@ -209,7 +209,7 @@ function validatePropose(args) {
     };
 }
 export function createTeamMcpHandler(client, options = {}) {
-    const version = options.serverVersion ?? "0.2.0";
+    const version = options.serverVersion ?? "0.3.0";
     const now = options.now ?? Date.now;
     async function handleToolCall(id, params) {
         if (!isPlainObject(params) || !isString(params.name) || !hasOnlyKeys(params, ["name", "arguments", "_meta"])) {

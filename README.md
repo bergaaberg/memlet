@@ -132,7 +132,7 @@ build and Node won't strip types inside `node_modules`.
 Write the pin by hand in `package.json`, then install:
 
 ```json
-"memlet": "git+https://github.com/bergaaberg/memlet.git#v0.2.0"
+"memlet": "git+https://github.com/bergaaberg/memlet.git#v0.3.0"
 ```
 
 - Use the `git+https` form so npm and pnpm resolve directly over HTTPS without requiring an SSH key.
