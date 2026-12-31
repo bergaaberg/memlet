@@ -1,10 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Team runs in a Cloudflare Durable Object with SQLite storage: `fromDurableObjectStorage(ctx.storage)` from `memlet/team`. No schema change, and Node hosts need no change. It has no independent deletion ledger. See "In a Durable Object" in TEAM.md.
+
 ## 0.3.0
 
 Adds Memlet Team, optional. Apps that only use the embedded `memlet` can move their pin with no migration from 0.2.0.
 
-- Team runs in a Cloudflare Durable Object with SQLite storage: `fromDurableObjectStorage(ctx.storage)` from `memlet/team`. No schema change, and Node hosts need no change. It has no independent deletion ledger. See "In a Durable Object" in TEAM.md.
 - Team `propose` and `restore` refuse a decision, fact or procedure tied to one ticket or moment (`invalid`, with a hint over MCP, CLI and workflow). `memlet_propose` now tells agents what belongs in shared memory. No schema change; accepted records and saved proposals are untouched. See "What belongs in shared memory" in TEAM.md.
 - Episodes can carry an expiry over HTTP and `taskFinish` (`expiresAt`), the CLI (`--expires`) and MCP (`expires`, where it is required). Upgrade the server before clients that send one: an older server answers `invalid`. `restore` keeps an episode's expiry instead of dropping it. Expired episodes leave reads when the host runs `archiveExpiredEpisodes`.
 - Team preview upgrades require rerunning `migrateTeam(db)` with old clients stopped. Existing rows gain `availability` (default active) and `restoredFrom` (default null). Search triggers now exclude unavailable rows. Embedded databases require no changes.
