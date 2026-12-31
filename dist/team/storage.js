@@ -3,6 +3,8 @@ export function rows(db, query, ...values) {
     return db.prepare(query).all(...values);
 }
 export function atomic(db, write, fn) {
+    if (db.atomically)
+        return db.atomically(fn);
     db.exec(write ? "BEGIN IMMEDIATE" : "BEGIN");
     try {
         const result = fn();
@@ -18,6 +20,23 @@ export function atomic(db, write, fn) {
         }
         throw error;
     }
+}
+/** `ctx.storage` of a Durable Object with SQLite storage. One object is one workspace's authority. */
+export function fromDurableObjectStorage(storage) {
+    const all = (query, values = []) => storage.sql.exec(query, ...values).toArray();
+    return {
+        exec: (query) => void all(query),
+        prepare: (query) => ({
+            all: (...values) => all(query, values),
+            run(...values) {
+                all(query, values);
+                // The cursor's rowsWritten counts index and trigger writes too. Purge needs what node:sqlite's run answers.
+                return all("SELECT changes() AS changes, last_insert_rowid() AS lastInsertRowid")[0];
+            },
+        }),
+        atomically: (fn) => storage.transactionSync(fn),
+        fts5: true,
+    };
 }
 const schema = `
 CREATE TABLE IF NOT EXISTS team_topics (
@@ -54,7 +73,7 @@ export function checkBackend(db) {
     if (typeof db?.prepare !== "function" ||
         typeof db.exec !== "function" ||
         typeof db.prepare("SELECT 1").run !== "function" ||
-        !rows(db, "SELECT 1 FROM pragma_module_list WHERE name='fts5'").length)
+        !(db.fts5 || rows(db, "SELECT 1 FROM pragma_module_list WHERE name='fts5'").length))
         throw new TeamError("unsupported");
 }
 const m5Tables = `
